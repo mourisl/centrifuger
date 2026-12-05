@@ -63,20 +63,23 @@ struct TaxonomyNode
     uint64_t parentTid;
     uint8_t  rank;
     uint8_t  leaf;
-    uint8_t  padding[6] ; // for memory alignment, should be 6 bytes in total, considering rank and leaf
+    uint8_t  unclassified ; // whether the node is unclassified, e.g. "unclassified Bacteria", "unclassified Eukaryota", etc.
+    uint8_t  padding[5] ; // for memory alignment, should be 6 bytes in total, considering rank and leaf
 
     TaxonomyNode(uint64_t _parent_tid, uint8_t  _rank, uint8_t _leaf):
       parentTid(_parent_tid), rank(_rank), leaf(_leaf) 
     {
       int i ;
-      for (i = 0 ; i < 6 ; ++i)
+      unclassified = false ;
+      for (i = 0 ; i < 5 ; ++i)
         padding[i] = 0 ;
     };
 
     TaxonomyNode(): parentTid(0), rank(RANK_UNKNOWN), leaf(false) 
     {
       int i ;
-      for (i = 0 ; i < 6 ; ++i)
+      unclassified = false ;
+      for (i = 0 ; i < 5 ; ++i)
         padding[i] = 0 ;
     }
 };
@@ -269,6 +272,14 @@ private:
     } else {
       std::cerr << "Error: " << fname << " doesn't exist!" << std::endl;
       throw 1;
+    }
+
+    // Find the unclassified nodes, e.g. "unclassified Bacteria", "unclassified Eukaryota", etc.
+    size_t i ;
+    for (i = 0 ; i < _nodeCnt ; ++i)
+    {
+      if (_taxonomyName[i].compare(0, strlen("unclassified"), "unclassified") == 0)
+        _taxonomyTree[i].unclassified = true ;
     }
   }
 
@@ -834,6 +845,63 @@ public:
 
     return ret ;
   }
+  
+  size_t LCA(const SimpleVector<size_t> &taxIds, std::vector<size_t> *lcaChildTaxIds, bool handleUnclassifiedTaxIds)
+  {
+    if (!handleUnclassifiedTaxIds)
+    {
+      return LCA(taxIds, lcaChildTaxIds) ;
+    }
+
+    size_t i, t ;
+    size_t taxCnt = taxIds.Size() ;
+    SimpleVector<size_t> unclassifiedTaxIds ; 
+    SimpleVector<size_t> regulardTaxIds ;
+    for (i = 0 ; i < taxCnt ; ++i)
+    {
+      t = taxIds[i] ;
+      if (t == _taxonomyTree[t].parentTid) // The root, no need to process
+        continue ;
+
+      do
+      {
+        if (_taxonomyTree[t].unclassified)
+        {
+          unclassifiedTaxIds.PushBack(taxIds[i]) ;
+          break ;
+        }
+        t = _taxonomyTree[t].parentTid ;
+      } while (t != _taxonomyTree[t].parentTid) ;
+
+      if (t == _rootCTaxId)
+        regulardTaxIds.PushBack(taxIds[i]) ;
+    }
+
+    if (unclassifiedTaxIds.Size() == 0)
+    {
+      return LCA(taxIds, lcaChildTaxIds) ;
+    }
+   
+    size_t regularLCA, unclassifiedCaseLCA  ;
+    regularLCA = LCA(regulardTaxIds, lcaChildTaxIds) ;
+    unclassifiedCaseLCA = LCA(unclassifiedTaxIds, NULL) ;
+
+    SimpleVector<size_t> tmpv ;
+    tmpv.Reserve(2) ;
+    tmpv.PushBack(regularLCA) ;
+    tmpv.PushBack(unclassifiedCaseLCA) ;
+    PromoteToCanonicalTaxRank(tmpv, false) ;
+    if ( _taxRankNum[ _taxonomyTree[tmpv[0]].rank ] <= _taxRankNum[ _taxonomyTree[tmpv[1]].rank ] )
+    {
+      return regularLCA ;
+    }
+    else
+    {
+      if (lcaChildTaxIds != NULL)
+        lcaChildTaxIds->clear() ;
+      return LCA(taxIds, lcaChildTaxIds) ;
+    }
+  }
 
   // Promote the tax id to higher level until number of taxids <= k, or reach LCA 
   void ReduceTaxIds(const SimpleVector<size_t> &taxIds, SimpleVector<size_t> &promotedTaxIds, int k,
@@ -883,12 +951,12 @@ public:
       size_t lca = _rootCTaxId ;
       if (promotedChildTaxIds == NULL)
       {
-        lca = LCA(taxIds, NULL) ;
+        lca = LCA(taxIds, NULL, false) ;
       }
       else 
       {
         std::vector<size_t> lcaChildTaxIds ;
-        lca = LCA(taxIds, &lcaChildTaxIds) ;
+        lca = LCA(taxIds, &lcaChildTaxIds, false) ;
         promotedChildTaxIds->push_back(lcaChildTaxIds) ;
       }
       promotedTaxIds.PushBack(lca) ;
@@ -1273,6 +1341,13 @@ public:
     _taxonomyName = new std::string[_nodeCnt] ;
     for (i = 0 ; i < _nodeCnt ; ++i)
       LoadString(fp, _taxonomyName[i]) ;
+
+    // Set the "unclassified" flag for the taxonomy nodes, this is for backward compatibility.
+    for (i = 0 ; i < _nodeCnt ; ++i)
+    {
+      if (_taxonomyName[i].compare(0, strlen("unclassified"), "unclassified") == 0)
+        _taxonomyTree[i].unclassified = true ;
+    }
 
     // Load the seqID information
     _seqIdToTaxId = new uint64_t[_seqCnt] ;
