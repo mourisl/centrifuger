@@ -64,7 +64,7 @@ struct TaxonomyNode
     uint8_t  rank;
     uint8_t  leaf;
     uint8_t  unclassified ; // whether the node is unclassified, e.g. "unclassified Bacteria", "unclassified Eukaryota", etc.
-    uint8_t  padding[5] ; // for memory alignment, should be 5 bytes in total, considering rank and leaf
+    uint8_t  padding[5] ; // for memory alignment, should be 5 bytes in total, considering rank, leaf, unclassified
 
     TaxonomyNode(uint64_t _parent_tid, uint8_t  _rank, uint8_t _leaf):
       parentTid(_parent_tid), rank(_rank), leaf(_leaf) 
@@ -275,8 +275,8 @@ private:
     }
 
     // Find the unclassified nodes, e.g. "unclassified Bacteria", "unclassified Eukaryota", etc.
-		SetUnclassifiedFlag() ;
-	}
+    SetUnclassifiedFlag() ;
+  }
 
   // File type: 0-seqid map file. 1-taxonomy file, where the first column is the taxonomy IDs 
   void ReadPresentTaxonomyLeafs(std::string fname, int filetype, std::map<uint64_t, int> &presentLeafs)
@@ -448,17 +448,17 @@ private:
     return false ;
   }
 
-	void SetUnclassifiedFlag()
-	{
-		size_t i ;
-		for (i = 0 ; i < _nodeCnt ; ++i)
-		{
-			if (_taxonomyName[i].compare(0, strlen("unclassified"), "unclassified") == 0)
-				_taxonomyTree[i].unclassified = true ;
-			else
-				_taxonomyTree[i].unclassified = false ;
-		}
-	}
+  void SetUnclassifiedFlag()
+  {
+    size_t i ;
+    for (i = 0 ; i < _nodeCnt ; ++i)
+    {
+      if (_taxonomyName[i].compare(0, strlen("unclassified"), "unclassified") == 0)
+        _taxonomyTree[i].unclassified = true ;
+      else
+        _taxonomyTree[i].unclassified = false ;
+    }
+  }
 public:
   Taxonomy() 
   {
@@ -1350,7 +1350,7 @@ public:
       LoadString(fp, _taxonomyName[i]) ;
 
     // Set the "unclassified" flag for the taxonomy nodes, this is for backward compatibility.
-		SetUnclassifiedFlag() ;
+    SetUnclassifiedFlag() ;
 
     // Load the seqID information
     _seqIdToTaxId = new uint64_t[_seqCnt] ;
