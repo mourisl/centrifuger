@@ -884,7 +884,7 @@ public:
         regularTaxIds.PushBack(taxIds[i]) ;
     }
 
-    if (unclassifiedTaxIds.Size() == 0)
+    if (unclassifiedTaxIds.Size() == 0 || regularTaxIds.Size() == 0)
     {
       return LCA(taxIds, lcaChildTaxIds) ;
     }
