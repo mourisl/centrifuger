@@ -157,6 +157,7 @@ private:
           k = genomeSeqIds.size() - 1 ;
         fmBuilderParam.endMarkerSA[i] = genomeSeqIds[k] ;
       }
+      fmBuilderParam.adjustedSA0 = genomeSeqIds[0] ;
     }
   }
 
