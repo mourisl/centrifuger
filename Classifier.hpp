@@ -475,8 +475,12 @@ private:
         // The backward search will handle these unknown characters.
         //if (aa[k] == '?' || aa[k] == '_')
         //  aa[k] = '?' ;
+        //if (aa[k] == '_')
+        //  break ;
         ++k ;
       }
+      //if (i + 2 < rlen) // if the last codon is a stop codon, we will not search it
+      //  k = 0 ;
       aa[k] = '\0' ;
       GetHitsFromRead(aa, k, frameHits[frame]) ;
     }
@@ -487,10 +491,7 @@ private:
     size_t ret ;
     for (frame = 0 ; frame < 3 ; ++frame)
     {
-      int size = frameHits[frame].Size() ;
-      size_t score = 0 ;
-      for (i = 0 ; i < size ; ++i)
-        score += CalculateHitsScore(frameHits[frame]) ;
+      size_t score = CalculateHitsScore(frameHits[frame]) ;
       if (score > maxScore)
       {
         maxScore = score ;
