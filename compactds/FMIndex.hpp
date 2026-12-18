@@ -207,6 +207,11 @@ private:
       sa = _auxData.adjustedSA0 ;
       return true ;
     }
+    else if (_auxData.hasEndMarker && i < _auxData.endMarkerSA.GetSize()) // The order matters, we have some special treatment for the end marker that actually store the information for the next character. If the modular test goes first, it will return a wrong value.
+    {
+      sa = _auxData.endMarkerSA[i] ; 
+      return true ;
+    }
     else if (i % _auxData.sampleRate == 0)
     {
       sa = _auxData.sampledSA[i / _auxData.sampleRate] ;
@@ -220,11 +225,6 @@ private:
         sa = _auxData.selectedSA[i] ;
         return true ;
       }
-    }
-    else if (_auxData.hasEndMarker && i < _auxData.endMarkerSA.GetSize())
-    {
-      sa = _auxData.endMarkerSA[i] ; 
-      return true ;
     }
 
     return false ;
