@@ -120,7 +120,7 @@ public:
       return onecntSum + Utils::Popcount(B[j] & MASK(i % WORDBITS + inclusive)) ;
     }*/
   }
-  
+
   void Save(FILE *fp)
   {
     fwrite(this, sizeof(*this), 1, fp) ;
@@ -270,6 +270,32 @@ public:
     //  inclusive variable is binary.
     return _R[ri] + ((_R[ri + 1]>> ((t + ((t>>60)&8))*9)) & 0x1ff) 
       + Utils::Popcount(B[wi] & ((MASK(i&(WORDBITS - 1))<<inclusive) + inclusive)) ;
+  }
+
+  void PairQuery(size_t i, size_t j, const WORD *B, const size_t &n, int inclusivei, int inclusivej, size_t &ranki, size_t &rankj) const
+  {
+    if (i >= n)
+      i = n - 1 ;
+    const size_t wi = i >> WORDBITS_WIDTH ;
+    const size_t wj = j >> WORDBITS_WIDTH ;
+
+    const size_t ri = (wi >> 3) * 2 ; // region/block id
+    const size_t ti = (wi & 7) - 1 ; // the offset in the subblock
+
+    const size_t checkpointi = _R[ri] + ((_R[ri + 1]>> ((ti + ((ti>>60)&8))*9)) & 0x1ff) ;
+    ranki = checkpointi + Utils::Popcount(B[wi] & ((MASK(i&(WORDBITS - 1))<<inclusivei) + inclusivei)) ;
+
+    if (wi == wj)
+    {
+      rankj = checkpointi + Utils::Popcount(B[wj] & ((MASK(j&(WORDBITS - 1))<<inclusivej) + inclusivej)) ;
+    }
+    else
+    {
+      const size_t rj = (wj >> 3) * 2 ; // region/block id
+      const size_t tj = (wj & 7) - 1 ; // the offset in the subblock
+      rankj = _R[rj] + ((_R[rj + 1]>> ((tj + ((tj>>60)&8))*9)) & 0x1ff) 
+        + Utils::Popcount(B[wj] & ((MASK(j&(WORDBITS - 1))<<inclusivej) + inclusivej)) ;
+    }
   }
 
   void Save(FILE *fp)

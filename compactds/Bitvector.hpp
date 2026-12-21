@@ -10,6 +10,7 @@ namespace compactds {
 class Bitvector
 {
 protected:
+  size_t _n ; // the total raw length of the bits  
   size_t _space ;
 public:
   Bitvector() {_space = 0 ;} 
@@ -28,6 +29,11 @@ public:
   // it is for 1 only for now
   virtual size_t Select(size_t i) const = 0 ;
  
+  size_t GetLength() const
+  {
+    return _n ;
+  }
+
   // Return the rightmost 1 in [0..i]
   // TODO: Handle the boundary cases
   size_t Pred(size_t i) const
@@ -54,6 +60,23 @@ public:
       return Rank1(i, inclusive) ;
     else
       return Rank0(i, inclusive) ;
+  }
+
+  virtual void PairRank1(size_t i, size_t j, int inclusivei, int inclusivej, size_t &ranki, size_t &rankj) const
+  {
+    ranki = Rank1(i, inclusivei) ;
+    rankj = Rank1(j, inclusivej) ;
+  }
+
+  // i, j are inclusive
+  void PairRank(size_t type, size_t i, size_t j, int inclusivei, int inclusivej, size_t &ranki, size_t &rankj) const
+  {
+    PairRank1(i, j, inclusivei, inclusivej, ranki, rankj) ;
+    if (type == 0)
+    {
+      ranki = i + inclusivei - ranki ;
+      rankj = j + inclusivej - rankj ;
+    }
   }
 
   virtual void Save(FILE *fp) 

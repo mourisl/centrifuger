@@ -415,9 +415,279 @@ public:
     return ret ;
   }
 
+  // Always inclusive
+  size_t RankAndTest(ALPHABET c, size_t i, bool &isC) const
+  {
+    size_t bi = i / _b ;
+    int type = _useRunBlock.Access(bi) ;
+    //size_t ranki = _useRunBlock.Rank(type, bi) ;
+    size_t ranki = _b < _n ? _useRunBlock.Rank(type, bi) : 1 ;
+    size_t otherRanki = (bi + 1) - ranki ;
+
+    size_t ret = 0 ;
+    if (type == 0)
+      ret = _waveletSeq.RankAndTest(c, (ranki - 1) * _b + i % _b, isC) ; // ranki>=1 because bi is of type.
+    else
+    {
+      bool inRun = true ;
+      size_t rbRank = _runBlockSeq.RankAndTest(c, ranki - 1, inRun) ; // type==1 makes sure ranki >= 1
+      isC = inRun ;
+      if (inRun) // This makes sure rbRank>=1 at (ranki-1)
+        ret = (rbRank - 1) * _b + i % _b + 1;
+      else
+        ret = rbRank * _b ;
+    }
+
+    if (otherRanki == 0)
+    {
+      return ret ;
+    }
+    if (type == 0)
+      ret += _runBlockSeq.Rank(c, otherRanki - 1) * _b ;
+    else
+      ret += _waveletSeq.Rank(c, otherRanki * _b - 1) ;
+
+    return ret ;
+  }
+
+  size_t InverseSelect(size_t i, ALPHABET &c) const
+  {
+    size_t bi = i / _b ;
+    int type = _useRunBlock.Access(bi) ;
+    //size_t ranki = _useRunBlock.Rank(type, bi) ;
+    size_t ranki = _b < _n ? _useRunBlock.Rank(type, bi) : 1 ;
+    size_t otherRanki = (bi + 1) - ranki ;
+
+    size_t ret = 0 ;
+    if (type == 0)
+      ret = _waveletSeq.InverseSelect((ranki - 1) * _b + i % _b, c) ; // ranki>=1 because bi is of type.
+    else
+    {
+      size_t rbRank = _runBlockSeq.InverseSelect(ranki - 1, c) ; // type==1 makes sure ranki >= 1
+      ret = (rbRank - 1) * _b + i % _b + 1 ;
+    }
+
+    if (otherRanki == 0)
+    {
+      return ret ;
+    }
+    if (type == 0)
+      ret += _runBlockSeq.Rank(c, otherRanki - 1) * _b ;
+    else
+      ret += _waveletSeq.Rank(c, otherRanki * _b - 1) ;
+
+    return ret ;
+  }
+
+  void PairRank(ALPHABET c, size_t i, size_t j, int inclusivei, int inclusivej, size_t &reti, size_t &retj) const
+  {
+    if (!inclusivei)
+    {
+      if (i == 0)
+      {
+        reti = 0 ;
+        retj = Rank(c, j, inclusivej) ;
+        return ;
+      }
+      else 
+        --i ;
+    }
+
+    if (!inclusivej)
+    {
+      if (j == 0)
+      {
+        reti = 0 ;
+        retj = 0 ;
+        return ;
+      }
+      else 
+        --j ;
+    }
+
+    if (_b == _n)
+    {
+      reti = 0 ;
+      retj = 0 ;
+      if (_useRunBlock.Access(0) == 1)
+      {
+        if (c == _runBlockSeq.Access(0))
+        {
+          reti = i + 1 ;
+          retj = j + 1 ;
+        }
+      }
+      else
+      {
+        _waveletSeq.PairRank(c, i, j, 1, 1, reti, retj) ;
+      }
+      return ;
+    }
+
+    size_t bi = i / _b ;
+    size_t bj = j / _b ;
+    int typei = _useRunBlock.Access(bi) ;
+    
+    if (bi == bj && typei == 1) // The case that saves most time: i and j is in the same run block
+    {
+      size_t ranki = _b < _n ? _useRunBlock.Rank(typei, bi) : 1 ;
+      size_t otherRanki = (bi + 1) - ranki ;
+
+      bool inRun = true ;
+      size_t rbRank = _runBlockSeq.RankAndTest(c, ranki - 1, inRun) ; // type==1 makes sure ranki >= 1
+      if (inRun) // This makes sure rbRank>=1 at (ranki-1)
+        reti = (rbRank - 1) * _b + i % _b + 1;
+      else
+        reti = rbRank * _b ;
+
+      if (otherRanki > 0)
+        reti += _waveletSeq.Rank(c, otherRanki * _b - 1) ;
+
+      if (inRun)
+        retj = reti + j - i ;
+      else // This is a runblock, and c is not the run character, so the rank stays the same
+        retj = reti ;
+    }
+    else
+    {
+      size_t ranki, rankj ;
+      
+      int typej = _useRunBlock.Access(bj) ;
+      _useRunBlock.PairRank1(bi, bj, 1, 1, ranki, rankj) ;
+     
+      if (rankj == 0)
+      {
+        _waveletSeq.PairRank(c, i, j, 1, 1, reti, retj) ;
+      }
+      else if (ranki == 0) // rankj > 0
+      {
+        reti = _waveletSeq.Rank(c, i, 1) ;
+
+        retj = 0 ;
+        if (typej == 0)
+        {
+          retj = _waveletSeq.Rank(c, (bj + 1 - rankj - 1) * _b + j % _b) ; // ranki>=1 because bi is of type.
+          if (rankj > 0)
+            retj += _runBlockSeq.Rank(c, rankj - 1) * _b ;
+        }                                                                           
+        else
+        {
+          bool inRun = true ;
+          size_t rbRank = _runBlockSeq.RankAndTest(c, rankj - 1, inRun) ; // type==1 makes sure rankj >= 1
+          if (inRun) // This makes sure rbRank>=1 at (ranki-1)
+            retj = (rbRank - 1) * _b + j % _b + 1;
+          else
+            retj = rbRank * _b ;
+
+          if (bj + 1 - rankj > 0)
+            retj += _waveletSeq.Rank(c, (bj + 1 - rankj) * _b - 1) ;
+        }
+      }
+      else
+      {
+        bool iInRun = true, jInRun = true ;
+
+        _runBlockSeq.PairRankAndTest(c, ranki - 1, rankj - 1, reti, retj, iInRun, jInRun) ; 
+        //reti = _runBlockSeq.RankAndTest(c, ranki - 1, iInRun) ; 
+        //retj = _runBlockSeq.RankAndTest(c, rankj - 1, jInRun) ;
+        
+       /* bool tmpinrun = true ;
+        size_t tmpi = _runBlockSeq.RankAndTest(c, ranki - 1, tmpinrun) ;
+        if (tmpi != reti || tmpinrun != iInRun)
+          printf("Error: %lu %lu %d %d (%c %c) %lu\n", tmpi, reti, tmpinrun, iInRun, c, _runBlockSeq.Access(ranki - 1), ranki) ;*/
+
+        reti *= _b ;
+        retj *= _b ;
+        size_t waveleti = (bi + 1 - ranki) * _b, waveletj = (bj + 1 - rankj) * _b ; 
+        
+        if (typei == 1 && iInRun)
+          reti = reti - _b + (1 + i % _b) ;
+        else if (typei == 0)
+          waveleti = waveleti - _b + i % _b + 1 ; // wavetlet>=_b before the adjustment
+                                                
+        if (typej == 1 && jInRun)
+          retj = retj - _b + (1 + j % _b) ;
+        else if (typej == 0)
+          waveletj = waveletj - _b + j % _b + 1;
+
+        size_t waveletRanki, waveletRankj ;
+        _waveletSeq.PairRank(c, waveleti, waveletj, 0, 0, waveletRanki, waveletRankj) ;
+
+        reti += waveletRanki ;
+        retj += waveletRankj ;
+      }
+    }
+  }
+
   size_t Select(ALPHABET c, size_t i) const
   {
     return 0 ;
+  }
+
+  void ConsecutiveAccess(size_t s, size_t e, ALPHABET *access) const
+  {
+    size_t i, j ;
+
+    size_t bi = s / _b ;
+    if (_b >= _n) 
+    {
+      if (_useRunBlock.Access(bi) == 1)
+      {
+        ALPHABET c = _runBlockSeq.Access(0) ;
+        for (i = s ; i <= e ; ++i)
+          access[i - s] = c ;
+      }
+      else
+      {
+        _waveletSeq.ConsecutiveAccess(s, e, access) ;
+      }
+    }
+    
+    ALPHABET *runBlockAccess = (ALPHABET *)malloc(sizeof(ALPHABET) * (e - s + 1)) ;
+    ALPHABET *plainAccess = (ALPHABET *)malloc(sizeof(ALPHABET) * (e - s + 1)) ;
+
+    // Extract the run block and plain block access values
+    size_t sp, ep ; // start and end index for run block and plain block
+   
+    size_t rankS = _useRunBlock.Rank(1, bi) ;
+    size_t rankE = _useRunBlock.Rank(1, e / _b) ;
+    _runBlockSeq.ConsecutiveAccess(rankS - 1, rankE - 1, runBlockAccess) ;
+
+    sp = _b * (bi + 1 - rankS) ;
+    if (_useRunBlock.Access(bi) == 0)
+      sp += s % _b ;
+    ep = _b * (e / _b + 1 - rankE) ;
+    if (_useRunBlock.Access(e / _b) == 0)
+      ep += e % _b + 1 ;
+    _waveletSeq.ConsecutiveAccess(sp, ep, plainAccess) ;
+
+    // Put them back
+    i = 0 ;
+    size_t ri = 0, pi = 0; //index for runblock and plain block access
+    for (bi = s / _b ; bi <= e / _b ; ++bi)
+    {
+      if (_useRunBlock.Access(bi) == 1)
+      {
+        ALPHABET c = runBlockAccess[ri] ;
+        ++ri ;
+
+        j = 0 ;
+        if (bi == s / _b)
+          j = s % _b ;
+
+        // The i<=e will handle the last block scenario 
+        for ( ; j < _b && i <= e ; ++j, ++i)
+          access[i - s] = c ;
+      }
+      else
+      {
+        size_t jTo = _b ;
+        if (bi == s / _b)
+          jTo = _b - s % _b ;
+        for (j = 0 ; j < jTo && i <= e ; ++j, ++i, ++pi)
+          access[i - s] = plainAccess[pi] ;
+      }
+    }
   }
 
   void Decompress(FixedSizeElemArray &S)
