@@ -641,6 +641,7 @@ public:
       {
         _waveletSeq.ConsecutiveAccess(s, e, access) ;
       }
+      return ;
     }
     
     ALPHABET *runBlockAccess = (ALPHABET *)malloc(sizeof(ALPHABET) * (e - s + 1)) ;

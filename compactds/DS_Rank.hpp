@@ -276,6 +276,8 @@ public:
   {
     if (i >= n)
       i = n - 1 ;
+    if (j >= n)
+      j = n - 1 ;
     const size_t wi = i >> WORDBITS_WIDTH ;
     const size_t wj = j >> WORDBITS_WIDTH ;
 
