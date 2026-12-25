@@ -13,7 +13,7 @@ protected:
   size_t _n ; // the total raw length of the bits  
   size_t _space ;
 public:
-  Bitvector() {_space = 0 ;} 
+  Bitvector() {_n = 0 ; _space = 0 ;} 
   ~Bitvector() {}
   
   // W is the plain bit vector
