@@ -14,7 +14,7 @@ struct _FMIndexAuxData
 {
   size_t n ; // the length of the text
 
-  int sampleStrategy ;
+  int sampleStrategy ; // 0: index sampling
   int sampleRate ;
   size_t sampleSize ;
   FixedSizeElemArray sampledSA ;
@@ -226,7 +226,7 @@ private:
         return true ;
       }
     }
-
+  
     return false ;
   }
 public:
@@ -361,21 +361,62 @@ public:
     return ret ;
   }
 
+  // Always inclusive for this case.
+  size_t RankAndTest(ALPHABET c, size_t p, bool &isC)
+  {
+    size_t ret = _BWT.RankAndTest(c, p, isC) ;
+    if (c == _lastChr && p < _firstISA)
+      ++ret ;
+    return ret ;
+  }
+
+  size_t InverseSelect(size_t p, ALPHABET &c)
+  {
+    size_t ret = _BWT.InverseSelect(p, c) ;
+    if (c == _lastChr && p < _firstISA)
+      ++ret ;
+    return ret ;
+  }
+
+  void PairRank(ALPHABET c, size_t i, size_t j, int inclusivei, int inclusivej, size_t &ri, size_t &rj)
+  {
+    _BWT.PairRank(c, i, j, inclusivei, inclusivej, ri, rj) ;
+    if (c == _lastChr)
+    {
+      if (i < _firstISA || (!inclusivei && i == _firstISA))
+        ++ri ;
+      if (j < _firstISA || (!inclusivej && j == _firstISA))
+        ++rj ;
+    }
+  }
+
   void BackwardExtend(ALPHABET c, size_t sp, size_t ep, 
       size_t &nextSp, size_t &nextEp)
   {
-    size_t offset = _plainAlphabetPartialSum[ _plainAlphabetCoder.Encode(c) ] ; 
-    //printf("%c: %d %d %d. %d %d\n", c, offset, sp, ep, _BWT.Rank(c, sp, 0),
-    //    _BWT.Rank(c, ep)) ;
-    // Need minus 1 here because the return of Rank is 1-based.
-    nextSp = offset + Rank(c, sp, /*inclusive=*/0) + 1 - 1 ;
-    
-    // TODO: Fix a potential issue of underflow.
-    //       Now it is handled by out side
+    size_t offset = _plainAlphabetPartialSum[ _plainAlphabetCoder.Encode(c) ] ;
+
     if (sp != ep)
+    {
+      //printf("%c: %d %d %d. %d %d\n", c, offset, sp, ep, _BWT.Rank(c, sp, 0),
+      //    _BWT.Rank(c, ep)) ;
+      // Need minus 1 here because the return of Rank is 1-based.
+      nextSp = offset + Rank(c, sp, /*inclusive=*/0) + 1 - 1 ;
+
+      // TODO: Fix a potential issue of underflow.
+      //       Now it is handled by out side
       nextEp = offset + Rank(c, ep) - 1 ;
+    }
     else
-      nextEp = nextSp + ((_BWT.Access(ep) == c) ? 0 : -1) ;
+    {
+      bool isC ;
+      nextEp = offset + RankAndTest(c, ep, isC) - 1;
+      if (isC)
+        nextSp = nextEp ;
+      else
+        nextSp = nextEp + 1 ; // Force end.
+      //nextEp = nextSp + ((_BWT.Access(ep) == c) ? 0 : -1) ;
+    }
+
   }
 
   // This one is essentially LF mapping 
@@ -383,6 +424,15 @@ public:
   {
     size_t offset = _plainAlphabetPartialSum[ _plainAlphabetCoder.Encode(c) ] ;
     return offset + Rank(c, p) - 1 ;
+  }
+
+  // Backward extend for the index p based on the character at BWT[p]
+  size_t BackwardExtend(size_t p)
+  {
+    ALPHABET c ;
+    size_t rank = InverseSelect(p, c) ;
+    size_t offset = _plainAlphabetPartialSum[ _plainAlphabetCoder.Encode(c) ] ;
+    return offset + rank - 1 ;
   }
 
   size_t GetBackwardSearchInitialRange(char *s, size_t m, size_t &sp, size_t &ep)
@@ -517,7 +567,7 @@ public:
     size_t ret = 0 ;
     while (!GetSampledSA(i, ret))
     {
-      i = BackwardExtend( _BWT.Access(i), i) ;
+      i = BackwardExtend(i) ;
       ++l ;
     }
     return ret ;
@@ -529,11 +579,11 @@ public:
     return _plainAlphabetPartialSum[ _plainAlphabetCoder.Encode(_lastChr) ] ;
   }
 
-  // Calculate the values for SA[sp..ep]
+  // Naive method to calculate the values for SA[sp..ep], and append that to the locatedSA vector
+  // Withoffset: return the actual value of SA considering the offset to the sampled point
   void LocateRange(size_t sp, size_t ep, bool withOffset, std::vector<size_t> &locatedSA)
   {
     size_t i ;
-    locatedSA.clear() ;
     for (i = sp ; i <= ep ; ++i)
     {
       size_t l ;

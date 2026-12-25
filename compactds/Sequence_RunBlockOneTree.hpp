@@ -433,6 +433,72 @@ public:
     return ret ;
   }
 
+  // Always inclusive
+  size_t RankAndTest(ALPHABET c, size_t i, bool &isC) const
+  {
+    size_t bi = i / _b ;
+    size_t r = _useRunBlock.Rank(1, bi, /*inclusive=*/0) ;
+    int type = _useRunBlock.Access(bi) ; // is the block containing i a run block or not.
+    
+    // remap i to the compressed string position
+    size_t remainder = 0 ;
+    size_t ci = i ; // index on the compressed seq
+    if (type == 1) 
+    {
+      // if it is in a run block, then move to the "representative" position
+      remainder = i % _b; 
+      ci -= (i % _b) ; 
+    }
+    ci -= (_b - 1) * r ; // Each runblock before introduce _b-1 extra positions
+    
+    size_t ret = 0 ;
+    bool inRun = false ;
+    if (type == 1)
+    {
+      ret = _compressedSeq.RankAndTest(c, ci, inRun) ;
+      isC = inRun ; 
+    }
+    else
+      ret = _compressedSeq.RankAndTest(c, ci, isC) ;
+    
+    if (ret > 0 && (_b < _n || inRun) )// The second condition will handle the case when we _b==_n and everything is compressed.
+      // ret is 1-based rank value, so need to -1 to get the index in the _alphabetRB
+      ret += _alphabetRB[ _alphabets.Encode(c) ].Rank(1, ret - 1) * (_b - 1) ; 
+    if (inRun) // inRun can only be true when type==1
+      ret = ret - (_b - 1) + remainder ;
+
+    return ret ;
+  }
+
+  size_t InverseSelect(size_t i, ALPHABET &c) const
+  {
+    size_t bi = i / _b ;
+    size_t r = _useRunBlock.Rank(1, bi, /*inclusive=*/0) ;
+    int type = _useRunBlock.Access(bi) ; // is the block containing i a run block or not.
+    
+    // remap i to the compressed string position
+    size_t remainder = 0 ;
+    size_t ci = i ; // index on the compressed seq
+    if (type == 1) 
+    {
+      // if it is in a run block, then move to the "representative" position
+      remainder = i % _b; 
+      ci -= (i % _b) ; 
+    }
+    ci -= (_b - 1) * r ; // Each runblock before introduce _b-1 extra positions
+    
+    size_t ret = 0 ;
+    ret = _compressedSeq.InverseSelect(ci, c) ;
+    
+    if (ret > 0 && (_b < _n || type == 1) ) // The second condition will handle the case when we _b==_n and everything is compressed.
+      // ret is 1-based rank value, so need to -1 to get the index in the _alphabetRB
+      ret += _alphabetRB[ _alphabets.Encode(c) ].Rank(1, ret - 1) * (_b - 1) ; 
+    if (type == 1) // inRun can only be true when type==1
+      ret = ret - (_b - 1) + remainder ;
+
+    return ret ;
+  }
+
   size_t Select(ALPHABET c, size_t i) const
   {
     return 0 ;
@@ -442,8 +508,8 @@ public:
   {
     S.Free() ;
     
-    /*size_t i, j, k ;
-    size_t rbIdx = 0 ;
+    size_t i, j, k ;
+    size_t csIdx = 0 ; // Index for compressedSeq
     size_t alphabetBit = Utils::Log2Ceil(_alphabets.GetSize()) ;
     S.Malloc(alphabetBit, _n) ;
     for (i = 0 ; i < _n ; i += _b)
@@ -452,7 +518,7 @@ public:
       WORD w = 0 ;
       if (_useRunBlock.Access(i / _b) == 1)
       {
-        WORD c = _alphabets.Encode(_runBlockSeq.Access(rbIdx)) ;
+        WORD c = _alphabets.Encode(_compressedSeq.Access(csIdx)) ;
         for (j = i ; j < i + _b && j < _n ; )
         {
           w = 0 ;
@@ -463,24 +529,23 @@ public:
           S.PackWrite(j, w, k - j) ;
           j = k ;
         }
-        ++rbIdx ;     
+        ++csIdx ;     
       }
       else
       {
-        size_t l = i - _b * rbIdx ; 
         for (j = i ; j < i + _b && j < _n ;)
         {
           w = 0 ;
-          for (k = j ; k < j + elemPerWord && k < i + _b && k < _n ; ++k, ++l)
+          for (k = j ; k < j + elemPerWord && k < i + _b && k < _n ; ++k, ++csIdx)
           {
-            WORD c = _alphabets.Encode(_waveletSeq.Access(l)) ;
+            WORD c = _alphabets.Encode(_compressedSeq.Access(csIdx)) ;
             w |= (c << ((k - j) * alphabetBit)) ;
           }
           S.PackWrite(j, w, k - j) ;
           j = k ;
         }
       }
-    }*/
+    }
   }
 
   void Save(FILE *fp)

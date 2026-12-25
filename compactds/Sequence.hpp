@@ -21,6 +21,11 @@ public:
     _alphabets = a ;  
   }
 
+  size_t GetLength() const
+  {
+    return _n ;
+  }
+
   virtual void Save(FILE *fp)
   {
     SAVE_VAR(fp, _space) ;
@@ -48,10 +53,27 @@ public:
     _space = 0 ;
     _alphabets.Free() ;
   }
+
   virtual size_t GetSpace() = 0 ; 
   virtual ALPHABET Access(size_t i) const = 0 ;
   virtual size_t Rank(ALPHABET c, size_t i, int inclusive = 1) const = 0 ;
   virtual size_t Select(ALPHABET c, size_t i) const = 0 ;
+
+  // access = S[s..e]
+  // The outside caller should allocate enough space for access, i.e., (e - s + 1) elements.
+  virtual void ConsecutiveAccess(size_t s, size_t e, ALPHABET *access) const 
+  {
+    size_t i ;
+    for (i = s ; i <= e ; i++)
+      access[i - s] = Access(i) ;
+  }
+
+  virtual void PairRank(ALPHABET c, size_t i, size_t j, int inclusivei, int inclusivej, size_t &ranki, size_t &rankj) const
+  {
+    ranki = Rank(c, i, inclusivei) ;
+    rankj = Rank(c, j, inclusivej) ;
+  }
+
   virtual void PrintStats() = 0 ;
 } ;
 }
