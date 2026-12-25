@@ -14,7 +14,6 @@ class Bitvector_Compressed : public Bitvector
 private:
   int _b ; // block size for bit vector
   int _pb ; // block size for partial sum array _P
-  size_t _n ; // the total raw length of the bits  
  
   // Variables for compress the bit vector
   FixedSizeElemArray _C ; // the array for the count of bits

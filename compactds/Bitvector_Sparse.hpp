@@ -15,7 +15,6 @@ namespace compactds {
 class Bitvector_Sparse: public Bitvector
 {
 private:
-  size_t _n ; // total length of the bit vector
   size_t _onecnt ; // number of 1s in the bit vector
   size_t _lastOneIdx ; // the index of the last one
   int _lowerBits ; // the split for lower and upper bits

@@ -15,7 +15,6 @@ class Bitvector_RunLength: public Bitvector
 protected:
   bool _zerofirst ; // whether the run-length array starts with 0 or _not.
   int _partialSumSpeed ;
-  size_t _n ; // total _number of bits
   size_t _rcnt ; // the _number of runs
 
   PartialSum _R ; // the partial sum of runs
