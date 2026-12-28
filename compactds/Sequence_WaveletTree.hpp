@@ -292,12 +292,189 @@ public:
     return i ;
   }
 
+  // Always inclusive, equivalent to Rank(T[i], i)
+  // While finding the rank, also get the character.
+  size_t InverseSelect(size_t i, ALPHABET &c) const
+  {
+    WORD code = 0 ;
+    int depth = 0 ;
+    int ti = 0 ;
+
+    for (depth = 0 ; ti != -1 ; ++depth)
+    {
+      int b = AccessInNode(ti, i) ;
+      code = (code << 1) | b ;
+      
+      //i = _T[ti].v.Rank(b, i) ;
+      i = RankInNode(ti, b, i) ;
+
+      // R count the number of 1's (or 0's), so we need to -1 to change it to 0-based index
+      //  as in the bitvector.
+      --i ; 
+      ti = _T[ti].children[b] ;
+    }
+    c = _alphabets.Decode(code, depth) ;
+    return i + 1 ;
+  }
+
+  void PairRank(ALPHABET c, size_t i, size_t j, int inclusivei, int inclusivej, size_t &ranki, size_t &rankj) const
+  {
+    int l = 0 ; // l: the length of the code
+    WORD code = _alphabets.Encode(c, l) ;
+    int depth = 0 ;
+    int ti = 0 ;
+    bool izero = false ;
+
+    if (inclusivei == 0)
+    {
+      if (i > 0)
+        --i ;
+      else
+        izero = true ;
+    }
+
+    if (inclusivej == 0)
+    {
+      if (j > 0)
+        --j ;
+      else
+      {
+        ranki = 0 ;
+        rankj = 0 ;
+        return ;
+      }
+    }
+
+    for (depth = 0 ; depth < l ; ++depth)
+    {
+      int b = (code >> (l - depth - 1)) & 1 ;
+      
+      //i = _T[ti].v.Rank(b, i, inclusivei) ;
+      //j = _T[ti].v.Rank(b, j, inclusivej) ;
+      //i = RankInNode(ti, b, i, inclusivei) ;
+      //j = RankInNode(ti, b, j, inclusivej) ;
+      if (!izero)
+        _T[ti].v.PairRank(b, i, j, 1, 1, i, j) ;
+      else
+        j = RankInNode(ti, b, j) ;
+
+      if (depth == l - 1)
+        break ;
+      // R count the number of 1's (or 0's), so we need to -1 to change it to 0-based index
+      //  as in the bitvector.
+      if (i > 0)
+        --i ; 
+      else
+        izero = true ;
+
+      if (j > 0)
+        --j ; 
+      else
+        break ;
+      ti = _T[ti].children[b] ;
+    }
+    ranki = i ;
+    rankj = j ;
+  }
+
+  void PairRankAndTest(ALPHABET c, size_t i, size_t j, size_t &ranki, size_t &rankj, bool &isiC, bool &isjC) const
+  {
+    int l = 0 ; // l: the length of the code
+    WORD code = _alphabets.Encode(c, l) ;
+    int depth = 0 ;
+    int ti = 0 ;
+    bool izero = false ; // This is different from the index i.
+
+    isiC = true ;
+    isjC = true ;
+    for (depth = 0 ; depth < l ; ++depth)
+    {
+      int b = (code >> (l - depth - 1)) & 1 ;
+      
+      if (isiC && !izero && b != AccessInNode(ti, i))
+        isiC = false ;
+      if (isjC && b != AccessInNode(ti, j))
+        isjC = false ;
+      
+      //i = _T[ti].v.Rank(b, i, inclusivei) ;
+      //j = _T[ti].v.Rank(b, j, inclusivej) ;
+      //i = RankInNode(ti, b, i, inclusivei) ;
+      //j = RankInNode(ti, b, j, inclusivej) ;
+      if (!izero)
+        _T[ti].v.PairRank(b, i, j, 1, 1, i, j) ;
+      else
+        j = RankInNode(ti, b, j) ;
+
+      if (depth == l - 1)
+        break ;
+      // R count the number of 1's (or 0's), so we need to -1 to change it to 0-based index
+      //  as in the bitvector.
+      if (i > 0)
+        --i ; 
+      else
+        izero = true ;
+
+      if (j > 0)
+        --j ; 
+      else
+        break ;
+      ti = _T[ti].children[b] ;
+    }
+    ranki = i ;
+    rankj = j ;
+  }
+
   // return: the index of the ith (1-based) c 
   size_t Select(ALPHABET c, size_t i) const 
   {
     int l = 0 ;
     WORD code = _alphabets.Encode(c, l) ;
     return RecursiveSelect(code, l, i, 0, 0) ;
+  }
+
+  void ConsecutiveAccess(size_t s, size_t e, ALPHABET *access) const
+  {
+    size_t *rankInNode = (size_t *)malloc(_tNodeCnt * sizeof(size_t)) ; // The rank 1 used so far in each node.
+    size_t i, k ;
+    for (i = 0 ; i < (size_t)_tNodeCnt ; ++i)
+      rankInNode[i] = _n + 1 ;
+
+    for (k = s ; k <= e ; ++k)
+    {
+      int l = 0 ;
+      WORD code = 0 ;
+      int ti = 0 ;
+      i = k ;
+      for (l = 0 ; ti != -1 ; ++l)
+      {
+        int b = AccessInNode(ti, i) ; // Bitvector access
+        code = (code << 1) | b ;
+       
+        size_t rank ;
+        if (rankInNode[ti] > _n) // The first time we access this node.
+        {
+          rankInNode[ti] = RankInNode(ti, 1, i) ;
+          if (b == 0)
+            rank = i + 1 - rankInNode[ti] ;
+          else
+            rank = rankInNode[ti] ;
+        }
+        else
+        {
+          if (b == 0)
+            rank = i + 1 - rankInNode[ti] ;
+          else
+          {
+            ++rankInNode[ti] ;
+            rank = rankInNode[ti] ;
+          }
+        }
+        i = rank - 1 ;
+        ti = _T[ti].children[b] ;
+      }
+      access[k - s] = _alphabets.Decode(code, l) ; 
+    }
+    free(rankInNode) ;
   }
 
   void Save(FILE *fp)

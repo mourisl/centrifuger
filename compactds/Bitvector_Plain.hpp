@@ -12,8 +12,6 @@ namespace compactds {
 class Bitvector_Plain : public Bitvector
 {
 private:
-  size_t _n ; // the total raw length of the bits  
-  
   // Variables for the bit vector
   WORD *_B ; // bitvector packed in WORD array
 
@@ -140,6 +138,11 @@ public:
   size_t Select(size_t i) const
   {
     return _select.Query(i, _rank, _B, _n) ;
+  }
+
+  void PairRank1(size_t i, size_t j, int inclusivei, int inclusivej, size_t &ranki, size_t &rankj) const
+  {
+    _rank.PairQuery(i, j, _B, _n, inclusivei, inclusivej, ranki, rankj) ;
   }
 
   size_t Select(int type, size_t i) const
