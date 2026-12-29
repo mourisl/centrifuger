@@ -19,7 +19,8 @@ private:
   int _v ; // period size  
   int *_dcs ; // DCs
   int _m ; // number of DCs 
-  std::map<int, int> _dcMap ; // maybe replace this with a bit vector later 
+  //std::map<int, int> _dcMap ; // maybe replace this with a bit vector later 
+  int *_dcMapArray ;
   int *_precomputedD ; // precomputed information for Delta query
 
   int GetB(int i, int r)
@@ -57,8 +58,10 @@ public:
     if (_dcs)
     {
       free(_dcs) ;
+      free(_dcMapArray) ;
       free(_precomputedD) ;
       _dcs = NULL ;
+      _dcMapArray = NULL ;
       _precomputedD = NULL ;
       _m = 0 ;
     }
@@ -68,6 +71,7 @@ public:
   void Init(int v)
   {
     int i ;
+    std::map<int, int> dcMap ;
     if (v <= 13)
       v = 14 ;
 
@@ -85,26 +89,28 @@ public:
     for (i = 0 ; i < 6 * r + 4 ; ++i)
     {
       int dc = rawdcs[i] % _v ;
-      if (_dcMap.find(dc) == _dcMap.end())
+      if (dcMap.find(dc) == dcMap.end())
       {
-        _dcMap[dc] = _m ;
+        dcMap[dc] = _m ;
         ++_m ;
       }
     }
     
     _dcs = (int *)malloc(sizeof(_dcs[0]) * _m) ;
     i = 0 ;
-    for (std::map<int, int>::iterator it = _dcMap.begin() ; it != _dcMap.end() ; ++it, ++i)
+    for (std::map<int, int>::iterator it = dcMap.begin() ; it != dcMap.end() ; ++it, ++i)
     {
       _dcs[i] = it->first ;
     }
     
-    // Reorder them into increasing order
+    // Reorder them into increasing order and intialize the _dcMapArray
+    _dcMapArray = (int *)malloc(sizeof(_dcMapArray[0]) * _v) ;
+    for (i = 0 ; i < _v ; ++i)
+      _dcMapArray[i] = -1 ;
+    
     std::sort(_dcs, _dcs + _m) ;
     for (i = 0 ; i < _m ; ++i)
-    {
-      _dcMap[_dcs[i]] = i ;
-    }
+      _dcMapArray[_dcs[i]] = i ;
     
     // Precompute the look up table d for Delta query
     // Lemma 4 in Fast Lightweight Suffix Array Construction and Checking 
@@ -136,7 +142,7 @@ public:
   // Check whether an element is in diff-cover
   bool IsInDC(size_t i)
   {
-    if (_dcMap.find(i%_v) != _dcMap.end())
+    if (_dcMapArray[i%_v] != -1)
       return true ;
     return false ;
   }
@@ -183,7 +189,7 @@ public:
   //  Assume i is in the difference cover.
   size_t CompactIndex(size_t i)
   {
-    return i / _v * _m + _dcMap[i % _v] ;
+    return i / _v * _m + _dcMapArray[i % _v] ;
     //int k = _dcMap[i%v] ;
     //return (n / v) * k + (k < coverCntInLastCycle ? k : coverCntInLastCycle) + i / _v ; 
   }
@@ -234,11 +240,11 @@ public:
     _precomputedD = (int *)malloc(sizeof(_precomputedD[0]) * _v) ;
     LOAD_ARR(fp, _precomputedD, _v) ;
     
-    _dcMap.clear() ;
+    _dcMapArray = (int *)malloc(sizeof(_dcMapArray[0]) * _v) ;
+    for (int i = 0 ; i < _v ; ++i)
+      _dcMapArray[i] = -1 ;
     for (int i = 0 ; i < _m ; ++i)
-    {
-      _dcMap[_dcs[i]] = i ;
-    }
+      _dcMapArray[_dcs[i]] = i ;
   }
 } ;
 }

@@ -256,27 +256,27 @@ public:
   {
     //if (n == 0). Should be handle externally to make sure no empty array is accessed (for now)
     //  return 0 ;
-    if (i >= n)
+    if (UNLIKELY(i >= n))
       return Query(n - 1, B, n, inclusive) ;
     
     const size_t wi = (i>>WORDBITS_WIDTH) ; // word id
     const size_t ri = (wi >> 3) * 2 ; // region/block id
-    const size_t t = (wi & 7) - 1 ; // the offset in the subblock
+    // When wi%8==0, t would equal to 63, so _R[ri+1] will shift to the top bit, which is 0.
+    const size_t t = ((wi - 1) & 7) * 9 ; // the offset in the subblock
     // 0x1ff is the mask for 9 bit
-    // The ((t>>60)&8))*9) portion is to avoid branching when wi%8 == 0
-    //  In this case, t=0xffff.., and (t + ((t>>60)&8))*9) == 63
-    //  and the top bit of _R[ri+1] is 0, which makes the whole portion == 0
+    // ~i&(WORDBITS-1) is essential WORDBITS-1-(i&(WORDBITS-1)), which is the number of bits to shift left to make the bit at position i to the leftmost position. If inclusive is 0, we move one additional bit to remove position i
     // The implementation of inclusive also avoids branching using property that 
     //  inclusive variable is binary.
-    return _R[ri] + ((_R[ri + 1]>> ((t + ((t>>60)&8))*9)) & 0x1ff) 
-      + Utils::Popcount(B[wi] & ((MASK(i&(WORDBITS - 1))<<inclusive) + inclusive)) ;
+    return _R[ri] + ((_R[ri + 1]>> t) & 0x1ff) 
+      //+ Utils::Popcount(B[wi] & ((MASK(i&(WORDBITS - 1))<<inclusive) + inclusive)) ;
+      + Utils::Popcount((B[wi] << (~i & (WORDBITS-1))) << (inclusive^1)) ;
   }
 
   void PairQuery(size_t i, size_t j, const WORD *B, const size_t &n, int inclusivei, int inclusivej, size_t &ranki, size_t &rankj) const
   {
-    if (i >= n)
+    if (UNLIKELY(i >= n))
       i = n - 1 ;
-    if (j >= n)
+    if (UNLIKELY(j >= n))
       j = n - 1 ;
     const size_t wi = i >> WORDBITS_WIDTH ;
     const size_t wj = j >> WORDBITS_WIDTH ;

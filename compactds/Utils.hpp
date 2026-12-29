@@ -72,8 +72,12 @@ const uint64_t MASK_ARRAY[65] =
 
 #ifdef __GNUC__
   #define CACHE_PREFETCH(x) __builtin_prefetch(x)
+  #define UNLIKELY(x) __builtin_expect(!!(x), 0)
+  #define LIKELY(x) __builtin_expect(!!(x), 1)
 #else
   #define CACHE_PREFETCH(x)
+  #define UNLIKELY(x) (x)
+  #define LIKELY(x) (x)
 #endif
 
 class Utils
