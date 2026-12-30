@@ -341,9 +341,8 @@ public:
     _auxData.sampleRate = builderParam.sampleRate ;
     _auxData.sampleSize = builderParam.sampleSize ;
     _auxData.sampleStrategy = builderParam.sampleStrategy ;
-    //_auxData.sampledSA = builderParam.sampledSA ;
-    _auxData.sampledSA.InitFromArray(0, builderParam.sampledSA, _auxData.sampleSize) ;
-    free(builderParam.sampledSA) ;
+    _auxData.sampledSA.Swap(builderParam.sampledSA) ;
+    _auxData.sampledSA.ShrinkElemLength( MAX(Utils::CountBits(builderParam.sampledSAMax), 1) ) ;
     
     if (builderParam.hasEndMarker)
     {

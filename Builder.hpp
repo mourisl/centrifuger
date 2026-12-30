@@ -9,6 +9,7 @@
 #include "compactds/FMIndex.hpp"
 #include "compactds/Alphabet.hpp"
 #include "compactds/SequenceCompactor.hpp"
+#include "compactds/ParallelUtils.hpp"
 #include "Taxonomy.hpp"
 #include "Dustmasker.hpp"
 
@@ -24,116 +25,40 @@ private:
   std::map<size_t, size_t> _seqLength ; // we use map here is for the case that a seq show up in the conversion table but not in the actual genome file.
   bool _protein ;
 
-  struct _preprocessThreadArg
+  // Mask and compact the genomes. The raw sequences in genomeBatch are released. 
+  static void PreprocessGenomeBatch(struct _Read *genomeBatch, int batchSize, SequenceCompactor &seqCompactor, int elemLength, Dustmasker *dustmasker, int threadCnt, FixedSizeElemArray *compactGenomes)
   {
-    int tid ;
-    int threadCnt ;
-    struct _Read *genomeBatch ;
-    int batchSize ;
-    Dustmasker *dustmasker ;
-
-    // Preprocess result is the compact genomes
-    SequenceCompactor *seqCompactor ;
-    FixedSizeElemArray *compactGenomes ;
-  } ;
-
-  static void *Preprocess_Thread(void *pArg)
-  {
-    int i ;
-    size_t j, k ;
-    struct _preprocessThreadArg &arg = *((struct _preprocessThreadArg *)pArg) ;
-    int tid = arg.tid ;
-    std::vector<struct _dustmasker_perfect_interval> dustmaskerIntervals ;
-    std::vector<struct _dustmasker_perfect_interval> dustmaskerWindowIntervals ; 
-
-    for ( i = 0 ; i < arg.batchSize ; ++i)
+    std::atomic<int> next(0) ;
+    ParallelUtils::RunThreads(MIN(threadCnt, batchSize), [&](int tid)
     {
-      if (i % arg.threadCnt != tid)
-        continue ;
-
-      if (arg.dustmasker != NULL)
+      int i ;
+      std::vector<struct _dustmasker_perfect_interval> dustmaskerIntervals ;
+      std::vector<struct _dustmasker_perfect_interval> dustmaskerWindowIntervals ; 
+      while ((i = next.fetch_add(1)) < batchSize)
       {
-        arg.dustmasker->MaskWithBuffer(arg.genomeBatch[i].seq, strlen(arg.genomeBatch[i].seq), dustmaskerWindowIntervals, dustmaskerIntervals) ;
-        size_t maskRegionSize = dustmaskerIntervals.size() ;
-        for (j = 0 ; j < maskRegionSize ; ++j)
+        char *seq = genomeBatch[i].seq ;
+        if (dustmasker != NULL)
         {
-          size_t start = dustmaskerIntervals[j].start ;
-          size_t end = dustmaskerIntervals[j].end ;
-          for (k = start ; k <= end ; ++k)
-            arg.genomeBatch[i].seq[k] = 'N' ;
+          dustmasker->MaskWithBuffer(seq, strlen(seq), dustmaskerWindowIntervals, dustmaskerIntervals) ;
+          for (size_t j = 0 ; j < dustmaskerIntervals.size() ; ++j)
+            memset(seq + dustmaskerIntervals[j].start, 'N', dustmaskerIntervals[j].end - dustmaskerIntervals[j].start + 1) ;
         }
+
+        compactGenomes[i].Malloc(elemLength, 0) ;
+        seqCompactor.Compact(seq, compactGenomes[i]) ;
+        free(seq) ;
+        genomeBatch[i].seq = NULL ;
       }
-
-      arg.seqCompactor->Compact(arg.genomeBatch[i].seq, *(arg.compactGenomes + i)) ;
-    }
-    if (arg.threadCnt > 1)
-      pthread_exit(NULL) ;
-    else
-      return NULL;
+    }) ;
   }
 
-  static void PreprocessGenomeBatch(struct _Read *genomeBatch, int batchSize, SequenceCompactor &seqCompactor, Dustmasker *dustmasker, int threadCnt, FixedSizeElemArray *compactGenomes)
-  {
-    int i ;
-    pthread_t *threads = (pthread_t *)malloc(sizeof(pthread_t) * threadCnt) ;
-    struct _preprocessThreadArg *threadArgs = (struct _preprocessThreadArg *)malloc(sizeof(struct _preprocessThreadArg) * threadCnt) ; 
-    pthread_attr_t attr ;
-    pthread_attr_init( &attr ) ;
-    pthread_attr_setdetachstate( &attr, PTHREAD_CREATE_JOINABLE ) ;
-
-    for (i = 0 ; i < threadCnt ; ++i)
-    {
-      threadArgs[i].tid = i ;
-      threadArgs[i].threadCnt = threadCnt ;
-      threadArgs[i].genomeBatch = genomeBatch ;
-      threadArgs[i].batchSize = batchSize ;
-      threadArgs[i].dustmasker = dustmasker ;
-      threadArgs[i].seqCompactor = &seqCompactor ;
-      threadArgs[i].compactGenomes = compactGenomes ;
-    }
-
-    for (i = 0 ; i < batchSize ; ++i)
-    {
-      compactGenomes[i].SetSize(0) ;
-    }
-
-    if (threadCnt <= 1)
-    {
-      Preprocess_Thread((void *)&threadArgs[0]) ;
-    }
-    else
-    {
-      for (i = 0 ; i < threadCnt ; ++i)
-        pthread_create(&threads[i], &attr, Preprocess_Thread, (void *)&threadArgs[i]) ;
-      for (int i = 0 ; i < threadCnt ; ++i)
-        pthread_join(threads[i], NULL) ;
-    }
-    pthread_attr_destroy( &attr ) ;
-    free(threads) ;
-    free(threadArgs) ;
-  }
-
-  // SampledSA need to be processed before FMIndex.Init() because the sampledSA is represented by FixedElemLengthArray, which requires the largest element size
-  void TransformSampledSAToSeqId(struct _FMBuilderParam &fmBuilderParam, std::vector<size_t> genomeSeqIds,
-      std::vector<size_t> genomeLens, size_t n)
+  // Convert the selected SAs to sequence ID. The sampled SAs are already converted when building the BWT.
+  void TransformSelectedSAToSeqId(struct _FMBuilderParam &fmBuilderParam, const std::vector<size_t> &genomeSeqIds,
+      const PartialSum &lenPsum)
   {
     size_t i ;
-    PartialSum lenPsum ;
-    lenPsum.Init(genomeLens.data(), genomeLens.size()) ;
     if (!fmBuilderParam.hasEndMarker)
     {
-      for (i = 0 ; i < fmBuilderParam.sampleSize ; ++i)
-      {
-        // The precomputeWidth + 1 here to handle the fuzzy boundary
-        if (fmBuilderParam.sampledSA[i] + fmBuilderParam.precomputeWidth + 1 < n)
-          fmBuilderParam.sampledSA[i] = genomeSeqIds[lenPsum.Search(
-              fmBuilderParam.sampledSA[i] + fmBuilderParam.precomputeWidth + 1)] ;  
-        else
-          fmBuilderParam.sampledSA[i] = genomeSeqIds[lenPsum.Search(
-              fmBuilderParam.sampledSA[i])] ;
-      }
-      fmBuilderParam.adjustedSA0 = genomeSeqIds[0] ;
-
       for (std::map<size_t, size_t>::iterator iter = fmBuilderParam.selectedSA.begin() ;
           iter != fmBuilderParam.selectedSA.end() ; ++iter)
       {
@@ -142,13 +67,6 @@ private:
     }
     else
     {
-      for (i = 0 ; i < fmBuilderParam.sampleSize ; ++i)
-      {
-        // No need for the fuzzy boundary if the boundary is accurately stored
-        fmBuilderParam.sampledSA[i] = genomeSeqIds[lenPsum.Search(
-            fmBuilderParam.sampledSA[i])] ;
-      }
-
       // Though $ represents the end of a sequence, its corresponding SA will be assigned to the next seqID, kind of representing the start of the next sequence 
       for (i = 0 ; i < fmBuilderParam.endMarkerCnt ; ++i)
       {
@@ -157,8 +75,8 @@ private:
           k = genomeSeqIds.size() - 1 ;
         fmBuilderParam.endMarkerSA[i] = genomeSeqIds[k] ;
       }
-      fmBuilderParam.adjustedSA0 = genomeSeqIds[0] ;
     }
+    fmBuilderParam.adjustedSA0 = genomeSeqIds[0] ;
   }
 
 public: 
@@ -203,12 +121,11 @@ public:
     struct _Read *genomeBatch = NULL ;
     const int maxBatchSize = 1024 * fmBuilderParam.threadCnt ;
     genomeBatch = (struct _Read *)calloc(sizeof(struct _Read), maxBatchSize) ;
+    size_t maxBatchLen = MIN((size_t)1000000000, fmBuilderParam.threadCnt * 64000000) ;
+    if (memoryConstraint != 0)
+      maxBatchLen = MIN(maxBatchLen, memoryConstraint / 10) ;
     std::vector<size_t> seqidBatch ;
     FixedSizeElemArray *compactGenomes = new FixedSizeElemArray[maxBatchSize] ;
-    for (k = 0 ; k < maxBatchSize ; ++k)
-    {
-      compactGenomes[k].Malloc(genomes.GetElemLength(), 1000000) ; // genomes is initialized through seqCompactor above, so we can reuse the element length.
-    }
     Dustmasker dustmasker ;
     if (dust)
     {
@@ -262,12 +179,12 @@ public:
         seqidBatch.push_back(seqid) ;
         totalSeqLen += refGenomeFile.GetReadLength() ;
         ++batchSize ; // valid genome sequence is added to the batch
-        if (totalSeqLen > (memoryConstraint != 0 ? memoryConstraint / 10 : 1000000000ull))
-            break ;
+        if (totalSeqLen > maxBatchLen)
+          break ;
       } 
       if (batchSize == 0)
         break ;
-      PreprocessGenomeBatch(genomeBatch, batchSize, seqCompactor, dust ? &dustmasker : NULL, fmBuilderParam.threadCnt, compactGenomes) ;
+      PreprocessGenomeBatch(genomeBatch, batchSize, seqCompactor, genomes.GetElemLength(), dust ? &dustmasker : NULL, fmBuilderParam.threadCnt, compactGenomes) ;
 
       // Now put the processed genomes into the final form.
       for (k = 0 ; k < batchSize ; ++k)
@@ -320,21 +237,8 @@ public:
         }
       } // End of for loop with k
       
-      // Check whether the compactGenomes took too much total memory. 
-      if (memoryConstraint != 0)
-      {
-        size_t totalBufferSize = 0 ;
-        for (k = 0 ; k < maxBatchSize ; ++k)
-          totalBufferSize += compactGenomes[k].GetSpace() ;
-        if (totalBufferSize > memoryConstraint / 10)
-        {
-          for (k = 0 ; k < maxBatchSize ; ++k)
-          {
-            compactGenomes[k].Free() ;
-            compactGenomes[k].Malloc(genomes.GetElemLength(), 1000000) ; // genomes is initialized through seqCompactor above, so we can reuse the element length.
-          }
-        }
-      }
+      for (k = 0 ; k < batchSize ; ++k)
+        compactGenomes[k].Free() ;
     } // End of while loop for reading genome batches 
   
     // Release the variables related to load genome batches
@@ -394,27 +298,30 @@ public:
     Utils::PrintLog("Found %lu sequences with total length %lu bp.", 
         genomeCnt, totalGenomeSize) ;
     
-    if (memoryConstraint != 0)
-      FMBuilder::InferParametersGivenMemory(genomes.GetSize(), alphabetSize, memoryConstraint,fmBuilderParam) ;
-    /*{
-      size_t memoryCost = totalGenomeSize / 4 / WORDBYTES + DIV_CEIL(totalGenomeSize, fmBuilderParam.sampleRate) * Utils::Log2Ceil(genomeCnt) ; // We need to substract other portion out, like the space for the rank structure and the reduced sampled SA. ;
-      if (memoryConstraint > adjustMemoryCost) 
-      {
-        FMBuilder::InferParametersGivenMemory(totalGenomeSize, alphabetSize, 
-            memoryConstraint, fmBuilderParam) ; 
-      }
-      else
-      {
-        Utils::PrintLog("No enough memory, please increase the memory allocation.") ;
-        exit(0) ;
-      }
-    }*/
 
+    // Store the sequence ID instead of the position for the sampled SA
+    PartialSum lenPsum ;
+    lenPsum.Init(genomeLens.data(), genomeLens.size()) ;
+    // The precomputeWidth + 1 here to handle the fuzzy boundary. No need for it if the boundary is accurately stored
+    const size_t fuzzyBoundary = fmBuilderParam.hasEndMarker ? 0 : fmBuilderParam.precomputeWidth + 1 ;
+    fmBuilderParam.convertSA = [&lenPsum, &genomeSeqIds, fuzzyBoundary, totalGenomeSize](size_t sa) -> size_t
+    {
+      return genomeSeqIds[lenPsum.Search(sa + fuzzyBoundary < totalGenomeSize ? sa + fuzzyBoundary : sa)] ;
+    } ;
+    for (i = 0 ; i < genomeCnt ; ++i)
+    {
+      fmBuilderParam.convertSAMax = MAX(fmBuilderParam.convertSAMax, genomeSeqIds[i]) ;
+      fmBuilderParam.checkpointTag = fmBuilderParam.checkpointTag * 1000003 + genomeSeqIds[i] ;
+      fmBuilderParam.checkpointTag = fmBuilderParam.checkpointTag * 1000003 + genomeLens[i] ;
+    }
+
+    if (memoryConstraint != 0)
+      FMBuilder::InferParametersGivenMemory(totalGenomeSize, alphabetSize, memoryConstraint, fmBuilderParam) ;
     FMBuilder::Build(genomes, totalGenomeSize, alphabetSize, BWT, firstISA, fmBuilderParam) ;
 
     genomes.Free() ;
-    Utils::PrintLog("Start to transform sampled SA to sequence ID.") ;
-    TransformSampledSAToSeqId(fmBuilderParam, genomeSeqIds, genomeLens, totalGenomeSize) ;
+    fmBuilderParam.convertSA = nullptr ; // It refers to the local variables
+    TransformSelectedSAToSeqId(fmBuilderParam, genomeSeqIds, lenPsum) ;
     Utils::PrintLog("Start to compress BWT with RBBWT.") ;
     _fmIndex.Init(BWT, totalGenomeSize, 
         firstISA, fmBuilderParam, alphabetList, alphabetSize) ;

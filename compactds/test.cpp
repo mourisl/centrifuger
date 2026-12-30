@@ -1125,7 +1125,7 @@ int main(int argc, char *argv[])
     
     // Check the cuts
     SuffixArrayGenerator saGenerator ;
-    size_t cutCnt = saGenerator.Init(s, n, n / 4, /*diffcov_v=*/4096, 4) ;
+    size_t cutCnt = saGenerator.Init(s, n, n / 4, /*diffcov_v=*/4096, n, /*threadCnt=*/4) ;
     /*for (i = 0 ; i < cutCnt ; ++i)
     {
       std::vector< std::vector<size_t> > pos = saGenerator.GetChunksPositions(s, n, i, i) ;
@@ -1140,11 +1140,13 @@ int main(int argc, char *argv[])
     size_t calculated = 0 ;
     for (i = 0 ; i < cutCnt ; ++i)
     {
-      std::vector< std::vector<size_t> > pos ;
-      saGenerator.GetChunksPositions(s, n, i, i, 0, n - 1, pos) ;
-      int size = pos[0].size() ;
-      printf("%lu %d. %lu\n", i, size, calculated) ;
-      saGenerator.SortSuffixByPos(s, n, pos[0].data(), size, sa + calculated) ;
+      size_t size = saGenerator.GetChunkStart(i + 1) - saGenerator.GetChunkStart(i) ;
+      printf("%lu %lu. %lu\n", i, size, calculated) ;
+      std::vector<struct _suffixElem> elems(size) ;
+      saGenerator.ExtractChunks(i, i + 1, std::vector<size_t>(), 4, elems.data()) ;
+      saGenerator.SortChunk(elems.data(), size) ;
+      for (size_t j = 0 ; j < size ; ++j)
+        sa[calculated + j] = SuffixArrayGenerator::GetPos(elems[j]) ;
       calculated += size ;
     }
     printf("Validate result: %d\n", saGenerator.ValidateSA(s, n, sa)) ;
