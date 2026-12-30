@@ -340,7 +340,7 @@ public:
     Dustmasker_Queue window(_w) ; // store the triplet code in the current window. The actual bases covered by the window is window.size() + 2.
     std::vector<struct _dustmasker_perfect_interval> P ; 
     
-    triplet = (_alphabetMap[(int)S[0]] << _alphabetBit) + _alphabetMap[(int)S[1]] ;
+    triplet = (_alphabetMap[(unsigned char)S[0]] << _alphabetBit) + _alphabetMap[(unsigned char)S[1]] ;
     for (wfinish = 2 ; wfinish < n ; ++wfinish)
     {
       size_t wstart = 0 ;
@@ -348,7 +348,7 @@ public:
         wstart = wfinish + 1 - _w ;
       SaveMaskedRegions(result, P, wstart) ;
       
-      triplet = ((triplet << _alphabetBit) & tripletMask) + _alphabetMap[(int)S[wfinish]] ;
+      triplet = ((triplet << _alphabetBit) & tripletMask) + _alphabetMap[(unsigned char)S[wfinish]] ;
       ShiftWindow(triplet, window, lv, rw, rv, countW, countV) ;
       //printf("%d %d %d. %d %d. %d. %d\n", rw, lv ,_T, wstart, wfinish, triplet, P.size()) ;
       if (rw * 10 > lv * _T) // The current window does not satisfy the condition 2. So it can have perfect interval inside.
@@ -377,7 +377,7 @@ public:
       return ;
 
     // Skip the Ns at the beginning
-    for (i = 0 ; i < n && _alphabetMap[(int)S[i]] == _alphabetSize - 1 ; ++i)
+    for (i = 0 ; i < n && _alphabetMap[(unsigned char)S[i]] == _alphabetSize - 1 ; ++i)
       ;
 
     for (; i < n ; )
@@ -386,7 +386,7 @@ public:
       size_t lastValidPos = i ;
       for (j = i ; j < n ; ++j)
       {
-        if (_alphabetMap[(int)S[j]] == _alphabetSize - 1)
+        if (_alphabetMap[(unsigned char)S[j]] == _alphabetSize - 1)
         {
           ++nCount ;
         }

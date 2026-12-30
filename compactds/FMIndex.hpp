@@ -175,6 +175,12 @@ struct _FMIndexAuxData
       }
     }
 
+    if (feof(fp) || ferror(fp))
+    {
+      Utils::PrintLog("ERROR: the index file is truncated or cannot be read.") ;
+      exit(EXIT_FAILURE) ;
+    }
+
     if (LOAD_VAR(fp, hasEndMarker) == 0) // This is mainly for backward compatbility of Centrifuger index
     {
       hasEndMarker = false ;
@@ -647,6 +653,7 @@ public:
     LOAD_VAR(fp, _lastChr) ;
 
     _BWT.Load(fp) ;
+    CheckComplete(fp) ;
     _alphabets.Load(fp) ;
     _plainAlphabetCoder.Load(fp) ;
     size_t alphabetSize = _plainAlphabetCoder.GetSize() ;
@@ -655,6 +662,16 @@ public:
     LOAD_ARR(fp, _plainAlphabetPartialSum, alphabetSize + 1) ;
 
     _auxData.Load(fp) ; 
+  }
+
+  // Stop if a read went past the end of the file, e.g. for an index that was not downloaded completely
+  static void CheckComplete(FILE *fp)
+  {
+    if (feof(fp) || ferror(fp))
+    {
+      Utils::PrintLog("ERROR: the index file is truncated or cannot be read.") ;
+      exit(EXIT_FAILURE) ;
+    }
   }
 } ;
 }

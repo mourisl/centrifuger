@@ -76,13 +76,43 @@ class ReadFiles
         gzFp = gzopen( fileNames[fileInd].c_str(), "r" ) ;
       else
         gzFp = gzdopen(fileno(stdin), "r") ;
+      if (gzFp == NULL)
+      {
+        fprintf(stderr, "ERROR: cannot open the sequence file %s\n", fileNames[fileInd].c_str()) ;
+        exit(EXIT_FAILURE) ;
+      }
       inSeq = kseq_init( gzFp ) ;
+    }
+
+    // kseq_read returns a negative value both at the end of a file and when the file is damaged.
+    // Tell them apart, otherwise the rest of a damaged file is skipped without notice.
+    void CheckReadStatus(int status)
+    {
+      int gzStatus = Z_OK ;
+      gzerror(gzFp, &gzStatus) ;
+      // A gzip file that is cut short is reported as Z_BUF_ERROR
+      if (status < -1 || (gzStatus != Z_OK && gzStatus != Z_STREAM_END))
+      {
+        fprintf(stderr, "ERROR: the sequence file %s is truncated or corrupted%s%s.\n",
+            fileNames[currentFpInd].c_str(), inSeq->name.l > 0 ? ", the last record read is " : "",
+            inSeq->name.l > 0 ? inSeq->name.s : "") ;
+        exit(EXIT_FAILURE) ;
+      }
+    }
+
+    // @return: false if the current file has no more record
+    bool ReadRecord()
+    {
+      int status = kseq_read( inSeq ) ;
+      if (status < 0)
+        CheckReadStatus(status) ;
+      return status >= 0 ;
     }
 
     void RemoveReadIdSuffix(char *id)
     {
       int len = strlen( id ) ;
-      if ( ( id[len - 1] == '1' || id[len - 1] == '2' )
+      if ( len >= 2 && ( id[len - 1] == '1' || id[len - 1] == '2' )
           && id[len - 2] == '/' )
       {
         id[len - 2] = '\0' ;
@@ -157,7 +187,8 @@ class ReadFiles
         if (globRet != 0)
         {
           globfree(&globResult) ;
-          fprintf(stderr, "glob() failed with return value %d.\n", globRet) ;
+          fprintf(stderr, "ERROR: no file matches %s (glob() returned %d).\n", file, globRet) ;
+          exit(EXIT_FAILURE) ;
         }
 
         for (i = 0 ; i < globResult.gl_pathc ; ++i)
@@ -213,7 +244,7 @@ class ReadFiles
     {
       //int len ;
       //char buffer[2048] ;
-      while ( currentFpInd < fileCnt && ( kseq_read( inSeq ) < 0 ) )
+      while ( currentFpInd < fileCnt && !ReadRecord() )
       {
         if (addSpecialReadForFileEnd)
         {
@@ -270,7 +301,7 @@ class ReadFiles
     {
       //int len ;
       //char buffer[2048] ;
-      while ( currentFpInd < fileCnt && ( kseq_read( inSeq ) < 0 ) )
+      while ( currentFpInd < fileCnt && !ReadRecord() )
       {
         if (addSpecialReadForFileEnd)
         {

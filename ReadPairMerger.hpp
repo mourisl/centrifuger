@@ -96,7 +96,7 @@ private:
   {
     int i ;
     for (i = 0 ; i < len ; ++i)
-      buffer[i] = _compChar[ (int)buffer[i] ] ;
+      buffer[i] = _compChar[ (unsigned char)buffer[i] ] ;
   }
 
 public:
@@ -132,13 +132,15 @@ public:
   int Merge(char *r1, char *q1, char *r2, char *q2, char **rm, char **qm, int &overlapSize, int &offset, int&bestMatchCnt) 
   {
     int i ;
-    int len1 = strlen(r1) ;
-    int len2 = strlen(r2) ;
-    
     *rm = NULL ;
     *qm = NULL ;
     if (r2 == NULL)
       return 0 ;
+    if (q1 == NULL || q2 == NULL) // Qualities are only useful when both mates have them
+      q1 = q2 = NULL ;
+
+    int len1 = strlen(r1) ;
+    int len2 = strlen(r2) ;
     
     char *rcr2 = strdup(r2) ;
     ReverseBuffer(rcr2, len2) ;

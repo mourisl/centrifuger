@@ -3,6 +3,7 @@
 
 #include "defs.h"
 #include "argvdefs.h"
+#include "FileUtils.hpp"
 #include "Taxonomy.hpp"
 #include "compactds/FMIndex.hpp"
 #include "compactds/Sequence_RunBlock.hpp"
@@ -77,13 +78,13 @@ int main(int argc, char *argv[])
   }
   
   sprintf(buffer, "%s.2.cfr", idxPrefix) ;
-  FILE *fp = fopen(buffer, "r") ;
+  FILE *fp = FileUtils::Open(buffer, "r") ;
   taxonomy.Load(fp) ;
   fclose(fp) ;
 
   std::map<size_t, size_t> seqLength ;
   sprintf(buffer, "%s.3.cfr", idxPrefix) ;
-  fp = fopen(buffer, "r") ;
+  fp = FileUtils::Open(buffer, "r") ;
   size_t tmp[2] ;
   while (fread(tmp, sizeof(tmp[0]), 2, fp))
     seqLength[tmp[0]] = tmp[1] ;
@@ -137,7 +138,7 @@ int main(int argc, char *argv[])
   {
     sprintf(buffer, "%s.1.cfr", idxPrefix) ; 
     FMIndex<Sequence_RunBlock> fm ;
-    FILE *fp = fopen(buffer, "r") ;
+    FILE *fp = FileUtils::Open(buffer, "r") ;
     fm.Load(fp) ;
     fclose(fp) ;
 

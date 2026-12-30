@@ -36,6 +36,33 @@ private:
     else
       fprintf(_fpClassification, "\t%s", s) ;
   }
+
+  // Not gzprintf: it writes nothing if the text is longer than its buffer (8kb), so long reads would be lost.
+  static void OutputRead(gzFile fp, const char *readid, const char *seq, const char *qual)
+  {
+    gzputs(fp, qual == NULL ? ">" : "@") ;
+    gzputs(fp, readid) ;
+    gzputs(fp, "\n") ;
+    gzputs(fp, seq) ;
+    gzputs(fp, "\n") ;
+    if (qual != NULL)
+    {
+      gzputs(fp, "+\n") ;
+      gzputs(fp, qual) ;
+      gzputs(fp, "\n") ;
+    }
+  }
+
+  static gzFile OpenReadOutput(const char *name)
+  {
+    gzFile fp = gzopen(name, "w1") ;
+    if (fp == NULL)
+    {
+      fprintf(stderr, "ERROR: cannot write to %s\n", name) ;
+      exit(EXIT_FAILURE) ;
+    }
+    return fp ;
+  }
 public:
   //ResultWriter(const Taxonomy taxonomy): _taxonomy(taxonomy)  
   ResultWriter() 
@@ -108,7 +135,7 @@ public:
   
   void SetClassificationOutput(const char *filename, const char *mode)
   {
-    _fpClassification = fopen(filename, mode) ;
+    _fpClassification = FileUtils::Open(filename, mode) ;
   }
 
   void SetOutputExpandedTaxIds(bool in)
@@ -147,27 +174,27 @@ public:
     if (hasMate)
     {
       sprintf(name, "%s_1%s", prefix, extension) ;
-      gzFps[0] = gzopen(name, "w1") ;
+      gzFps[0] = OpenReadOutput(name) ;
      
       sprintf(name, "%s_2%s", prefix, extension) ;
-      gzFps[1] = gzopen(name, "w1") ;
+      gzFps[1] = OpenReadOutput(name) ;
     }
     else
     {
       sprintf(name, "%s%s", prefix, extension) ;
-      gzFps[0] = gzopen(name, "w1") ;
+      gzFps[0] = OpenReadOutput(name) ;
     }
 
     extension[2] = 'a' ; // always 'fa' for barcode and umi
     if (hasBarcode)
     {
       sprintf(name, "%s_bc%s", prefix, extension) ;
-      gzFps[2] = gzopen(name, "w1") ;
+      gzFps[2] = OpenReadOutput(name) ;
     }
     if (hasUmi)
     {
       sprintf(name, "%s_um%s", prefix, extension) ;
-      gzFps[3] = gzopen(name, "w1") ;
+      gzFps[3] = OpenReadOutput(name) ;
     }
 
     free(name) ;
@@ -251,35 +278,20 @@ public:
       else
         continue ;
       
-      if (qual1 == NULL)
-        gzprintf(gzFps[0], ">%s\n%s\n", readid, seq1) ;
-      else
-        gzprintf(gzFps[0], "@%s\n%s\n+\n%s\n", readid, seq1, qual1) ;
-      
+      OutputRead(gzFps[0], readid, seq1, qual1) ;
       if (seq2 != NULL) 
-      {
-        if (qual2 == NULL)
-          gzprintf(gzFps[1], ">%s\n%s\n", readid, seq2) ;
-        else
-          gzprintf(gzFps[1], "@%s\n%s\n+\n%s\n", readid, seq2, qual2) ;
-      }
-
+        OutputRead(gzFps[1], readid, seq2, qual2) ;
       if (_hasBarcode)
-      {
-        gzprintf(gzFps[2], ">%s\n%s\n", readid, barcode) ;
-      }
-
+        OutputRead(gzFps[2], readid, barcode, NULL) ;
       if (_hasUmi)
-      {
-        gzprintf(gzFps[3], ">%s\n%s\n", readid, umi) ;
-      }
+        OutputRead(gzFps[3], readid, umi, NULL) ;
     }
   }
 
   void Finalize()
   {
-    Utils::PrintLog("Processed %lu read fragments, and %lu (%.2lf\%) can be classified.",
-        _totalCnt, _classifiedCnt, (double)_classifiedCnt / (double)_totalCnt * 100.0) ;
+    Utils::PrintLog("Processed %lu read fragments, and %lu (%.2lf%%) can be classified.",
+        _totalCnt, _classifiedCnt, _totalCnt > 0 ? (double)_classifiedCnt / (double)_totalCnt * 100.0 : 0.0) ;
   }
 } ;
 
