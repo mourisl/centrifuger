@@ -237,12 +237,20 @@ void *LoadReads_Thread(void *pArg)
 }
 
 // Replace the low-complexity regions of a read with N.
-void MaskRead(char *r, Dustmasker &dustmasker, std::vector<struct _dustmasker_perfect_interval> &windowIntervals, 
-    std::vector<struct _dustmasker_perfect_interval> &intervals)
+// @return: the read itself if there is no such region, otherwise the masked copy held by buffer
+char *MaskRead(char *r, Dustmasker &dustmasker, std::vector<struct _dustmasker_perfect_interval> &windowIntervals, 
+    std::vector<struct _dustmasker_perfect_interval> &intervals, std::vector<char> &buffer)
 {
-  dustmasker.MaskWithBuffer(r, strlen(r), windowIntervals, intervals) ;
-  for (size_t i = 0 ; i < intervals.size() ; ++i)
-    memset(r + intervals[i].start, 'N', intervals[i].end - intervals[i].start + 1) ;
+  size_t i ;
+  size_t len = strlen(r) ;
+  dustmasker.MaskWithBuffer(r, len, windowIntervals, intervals) ;
+  if (intervals.size() == 0)
+    return r ;
+
+  buffer.assign(r, r + len + 1) ;
+  for (i = 0 ; i < intervals.size() ; ++i)
+    memset(buffer.data() + intervals[i].start, 'N', intervals[i].end - intervals[i].start + 1) ;
+  return buffer.data() ;
 }
 
 void *ClassifyReads_Thread(void *pArg)
@@ -261,6 +269,7 @@ void *ClassifyReads_Thread(void *pArg)
   char *r1[groupSize], *r2[groupSize] ;
   char *rm[groupSize], *qm[groupSize] ; // merged read pair
   struct _classifierResult *results[groupSize] ;
+  std::vector<char> maskedRead1[groupSize], maskedRead2[groupSize] ;
 
   int start ;
   while ((start = arg.nextRead->fetch_add(groupSize)) < arg.batchSize)
@@ -282,12 +291,12 @@ void *ClassifyReads_Thread(void *pArg)
         r2[i] = NULL ;
       }
 
-      // Dustmasking the reads
+      // Dustmasking the reads. The input reads are not changed, because they may be output later (--un, --cl).
       if (!arg.protein && arg.dust)
       {
-        MaskRead(r1[i], dustmasker, dustmaskerWindowIntervals, dustmaskerIntervals) ;
+        r1[i] = MaskRead(r1[i], dustmasker, dustmaskerWindowIntervals, dustmaskerIntervals, maskedRead1[i]) ;
         if (r2[i])
-          MaskRead(r2[i], dustmasker, dustmaskerWindowIntervals, dustmaskerIntervals) ;
+          r2[i] = MaskRead(r2[i], dustmasker, dustmaskerWindowIntervals, dustmaskerIntervals, maskedRead2[i]) ;
       }
     }
 
