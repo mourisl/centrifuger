@@ -218,6 +218,85 @@ private:
     }
   } ;
 
+  // The information for the batch functions
+  struct _blockBatch
+  {
+    size_t offset[SEQUENCE_BATCH_SIZE] ; // the offset in the block
+    int type[SEQUENCE_BATCH_SIZE] ;
+    size_t typeCnt[SEQUENCE_BATCH_SIZE] ; // the number of blocks of the same type until this block
+    size_t otherCnt[SEQUENCE_BATCH_SIZE] ; // the number of blocks of the other type
+  } ;
+
+  // The queries on one of the wavelet trees
+  struct _treeBatch
+  {
+    int cnt ;
+    int owner[SEQUENCE_BATCH_SIZE] ; // the index of the original query
+    ALPHABET c[SEQUENCE_BATCH_SIZE] ;
+    size_t p[SEQUENCE_BATCH_SIZE] ;
+    size_t rank[SEQUENCE_BATCH_SIZE] ;
+    bool isC[SEQUENCE_BATCH_SIZE] ;
+
+    _treeBatch():cnt(0), c(), p() {}
+
+    void Add(int k, size_t pos)
+    {
+      owner[cnt] = k ;
+      p[cnt] = pos ;
+      ++cnt ;
+    }
+  } ;
+
+  void LocateBlockBatch(const size_t *p, int m, struct _blockBatch &block) const
+  {
+    int k ;
+    size_t bi[SEQUENCE_BATCH_SIZE] ;
+    for (k = 0 ; k < m ; ++k)
+    {
+      bi[k] = p[k] / _b ;
+      block.offset[k] = p[k] - bi[k] * _b ;
+      _useRunBlock.Prefetch(bi[k]) ;
+    }
+    for (k = 0 ; k < m ; ++k)
+    {
+      block.type[k] = _useRunBlock.Access(bi[k]) ;
+      block.typeCnt[k] = _useRunBlock.Rank(block.type[k], bi[k]) ;
+      block.otherCnt[k] = bi[k] + 1 - block.typeCnt[k] ;
+    }
+  }
+
+  // Add the position in the tree for the block type of query k, and the last position before it in the other tree 
+  void AddTreeQuery(size_t p, const struct _blockBatch &block, int k, struct _treeBatch &plain, struct _treeBatch &run) const
+  {
+    const size_t plainCnt = block.type[k] == 0 ? block.typeCnt[k] : block.otherCnt[k] ;
+    const size_t runCnt = block.type[k] == 0 ? block.otherCnt[k] : block.typeCnt[k] ;
+    if (plainCnt > 0)
+    {
+      size_t pos = block.type[k] == 0 ? (plainCnt - 1) * _b + block.offset[k] : plainCnt * _b - 1 ;
+      _waveletSeq.Prefetch(pos) ;
+      plain.Add(k, pos) ;
+    }
+    if (runCnt > 0)
+    {
+      _runBlockSeq.Prefetch(runCnt - 1) ;
+      run.Add(k, runCnt - 1) ;
+    }
+  }
+
+  // Move the queries whose own block is not of the given type to other
+  static void SplitTreeBatch(const struct _blockBatch &block, int type, struct _treeBatch &batch, struct _treeBatch &other)
+  {
+    int cnt = batch.cnt ;
+    batch.cnt = 0 ;
+    for (int i = 0 ; i < cnt ; ++i)
+    {
+      if (block.type[batch.owner[i]] == type)
+        batch.Add(batch.owner[i], batch.p[i]) ;
+      else
+        other.Add(batch.owner[i], batch.p[i]) ;
+    }
+  }
+
   // Split the sequence into segments for the threads. A segment has complete blocks, unless there is only one block.
   // Each WORD of the block indicator only belongs to one segment.
   size_t GetSegmentLength(int threadCnt) const
@@ -471,6 +550,113 @@ public:
       ret += _waveletSeq.Rank(c, otherRanki * _b - 1) ;
 
     return ret ;
+  }
+
+  void RankAndTestBatch(const ALPHABET *c, const size_t *p, int m, size_t *rank, bool *isC) const
+  {
+    int k ;
+    if (_b == _n)
+    {
+      if (_useRunBlock.Access(0) == 1)
+      {
+        for (k = 0 ; k < m ; ++k)
+          rank[k] = RankAndTest(c[k], p[k], isC[k]) ;
+        return ;
+      }
+      for (k = 0 ; k < m ; ++k)
+        _waveletSeq.Prefetch(p[k]) ;
+      _waveletSeq.RankAndTestBatch(c, p, m, rank, isC) ;
+      return ;
+    }
+
+    struct _blockBatch block ;
+    struct _treeBatch plain, run ; // the queries on _waveletSeq and _runBlockSeq
+    LocateBlockBatch(p, m, block) ;
+    for (k = 0 ; k < m ; ++k)
+    {
+      AddTreeQuery(p[k], block, k, plain, run) ;
+      if (block.type[k] == 0 || block.otherCnt[k] > 0)
+        plain.c[plain.cnt - 1] = c[k] ;
+      if (block.type[k] == 1 || block.otherCnt[k] > 0)
+        run.c[run.cnt - 1] = c[k] ;
+    }
+    _waveletSeq.RankAndTestBatch(plain.c, plain.p, plain.cnt, plain.rank, plain.isC) ;
+    _runBlockSeq.RankAndTestBatch(run.c, run.p, run.cnt, run.rank, run.isC) ;
+
+    for (k = 0 ; k < m ; ++k)
+      rank[k] = 0 ;
+    for (int i = 0 ; i < plain.cnt ; ++i)
+    {
+      k = plain.owner[i] ;
+      rank[k] += plain.rank[i] ;
+      if (block.type[k] == 0)
+        isC[k] = plain.isC[i] ;
+    }
+    for (int i = 0 ; i < run.cnt ; ++i)
+    {
+      k = run.owner[i] ;
+      rank[k] += run.rank[i] * _b ;
+      if (block.type[k] == 1)
+      {
+        isC[k] = run.isC[i] ;
+        if (isC[k]) // p[k] is in the last block of the rank
+          rank[k] = rank[k] - _b + block.offset[k] + 1 ;
+      }
+    }
+  }
+
+  void InverseSelectBatch(const size_t *p, int m, size_t *rank, ALPHABET *c) const
+  {
+    int i, k ;
+    if (_b == _n)
+    {
+      if (_useRunBlock.Access(0) == 1)
+      {
+        for (k = 0 ; k < m ; ++k)
+          rank[k] = InverseSelect(p[k], c[k]) ;
+        return ;
+      }
+      for (k = 0 ; k < m ; ++k)
+        _waveletSeq.Prefetch(p[k]) ;
+      _waveletSeq.InverseSelectBatch(p, m, rank, c) ;
+      return ;
+    }
+
+    struct _blockBatch block ;
+    struct _treeBatch plain, run ;
+    LocateBlockBatch(p, m, block) ;
+    // The first round is for the characters
+    for (k = 0 ; k < m ; ++k)
+      AddTreeQuery(p[k], block, k, plain, run) ;
+    // Put the queries on the block type of p[k] to the front, because the others need to know the characters
+    struct _treeBatch plainOther, runOther ;
+    SplitTreeBatch(block, 0, plain, plainOther) ;
+    SplitTreeBatch(block, 1, run, runOther) ;
+    _waveletSeq.InverseSelectBatch(plain.p, plain.cnt, plain.rank, plain.c) ;
+    _runBlockSeq.InverseSelectBatch(run.p, run.cnt, run.rank, run.c) ;
+    for (i = 0 ; i < plain.cnt ; ++i)
+    {
+      k = plain.owner[i] ;
+      c[k] = plain.c[i] ;
+      rank[k] = plain.rank[i] ;
+    }
+    for (i = 0 ; i < run.cnt ; ++i)
+    {
+      k = run.owner[i] ;
+      c[k] = run.c[i] ;
+      rank[k] = (run.rank[i] - 1) * _b + block.offset[k] + 1 ;
+    }
+
+    for (i = 0 ; i < plainOther.cnt ; ++i)
+      plainOther.c[i] = c[plainOther.owner[i]] ;
+    for (i = 0 ; i < runOther.cnt ; ++i)
+      runOther.c[i] = c[runOther.owner[i]] ;
+    _waveletSeq.RankAndTestBatch(plainOther.c, plainOther.p, plainOther.cnt, plainOther.rank, plainOther.isC) ;
+    _runBlockSeq.RankAndTestBatch(runOther.c, runOther.p, runOther.cnt, runOther.rank, runOther.isC) ;
+    for (i = 0 ; i < plainOther.cnt ; ++i)
+      rank[plainOther.owner[i]] += plainOther.rank[i] ;
+    for (i = 0 ; i < runOther.cnt ; ++i)
+      rank[runOther.owner[i]] += runOther.rank[i] * _b ;
   }
 
   void PairRank(ALPHABET c, size_t i, size_t j, int inclusivei, int inclusivej, size_t &reti, size_t &retj) const

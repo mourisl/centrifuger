@@ -211,6 +211,48 @@ private:
     }
   } ;
 
+  // Get the positions on the compressed sequence for the batch functions
+  void LocateBatch(const size_t *p, int m, int *type, size_t *ci, size_t *remainder) const
+  {
+    int k ;
+    size_t bi[SEQUENCE_BATCH_SIZE] ;
+    for (k = 0 ; k < m ; ++k)
+    {
+      bi[k] = p[k] / _b ;
+      _useRunBlock.Prefetch(bi[k]) ;
+    }
+    for (k = 0 ; k < m ; ++k)
+    {
+      type[k] = _useRunBlock.Access(bi[k]) ;
+      remainder[k] = type[k] == 1 ? p[k] - bi[k] * _b : 0 ;
+      ci[k] = p[k] - remainder[k] - (_b - 1) * _useRunBlock.Rank(1, bi[k], /*inclusive=*/0) ;
+      _compressedSeq.Prefetch(ci[k]) ;
+    }
+  }
+
+  // Convert the rank on the compressed sequence to the original sequence, see RankAndTest
+  void AddRunBlockBatch(const ALPHABET *c, int m, const int *type, const bool *isC, const size_t *remainder, size_t *rank) const
+  {
+    int k ;
+    int code[SEQUENCE_BATCH_SIZE] ;
+    for (k = 0 ; k < m ; ++k)
+    {
+      code[k] = -1 ;
+      if (rank[k] > 0 && (_b < _n || (type[k] == 1 && isC[k])))
+      {
+        code[k] = _alphabets.Encode(c[k]) ;
+        _alphabetRB[code[k]].Prefetch(rank[k] - 1) ;
+      }
+    }
+    for (k = 0 ; k < m ; ++k)
+    {
+      if (code[k] >= 0)
+        rank[k] += _alphabetRB[code[k]].Rank(1, rank[k] - 1) * (_b - 1) ;
+      if (type[k] == 1 && isC[k])
+        rank[k] = rank[k] - (_b - 1) + remainder[k] ;
+    }
+  }
+
   // Split the sequence into segments for the threads. A segment has complete blocks, unless there is only one block.
   // Each WORD of the block indicator only belongs to one segment.
   size_t GetSegmentLength(int threadCnt) const
@@ -486,6 +528,29 @@ public:
       ret = ret - (_b - 1) + remainder ;
 
     return ret ;
+  }
+
+  void RankAndTestBatch(const ALPHABET *c, const size_t *p, int m, size_t *rank, bool *isC) const
+  {
+    int type[SEQUENCE_BATCH_SIZE] ;
+    size_t ci[SEQUENCE_BATCH_SIZE] = {0} ;
+    size_t remainder[SEQUENCE_BATCH_SIZE] ;
+    LocateBatch(p, m, type, ci, remainder) ;
+    _compressedSeq.RankAndTestBatch(c, ci, m, rank, isC) ;
+    AddRunBlockBatch(c, m, type, isC, remainder, rank) ;
+  }
+
+  void InverseSelectBatch(const size_t *p, int m, size_t *rank, ALPHABET *c) const
+  {
+    int type[SEQUENCE_BATCH_SIZE] ;
+    size_t ci[SEQUENCE_BATCH_SIZE] = {0} ;
+    size_t remainder[SEQUENCE_BATCH_SIZE] ;
+    bool isC[SEQUENCE_BATCH_SIZE] ;
+    LocateBatch(p, m, type, ci, remainder) ;
+    _compressedSeq.InverseSelectBatch(ci, m, rank, c) ;
+    for (int k = 0 ; k < m ; ++k)
+      isC[k] = true ;
+    AddRunBlockBatch(c, m, type, isC, remainder, rank) ;
   }
 
   size_t Select(ALPHABET c, size_t i) const

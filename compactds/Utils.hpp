@@ -9,6 +9,9 @@
 #include <stdio.h>
 #include <math.h>
 #include <string.h>
+#ifdef __linux__
+#include <sys/mman.h>
+#endif
 
 namespace compactds {
 #define WORD_64 // comment this out if word size is 32
@@ -275,6 +278,22 @@ public:
   static WORD *MallocByBits(size_t l)
   {
     return (WORD *)calloc(BitsToWords(l), sizeof(WORD)) ;
+  }
+  
+  // Allocate memory for a large array with random accesses. Huge pages avoid most of the TLB misses.
+  // The memory is not initialized, and should be released with free.
+  static void *MallocHuge(size_t bytes)
+  {
+#ifdef MADV_HUGEPAGE
+    const size_t pageSize = 1<<21 ;
+    void *ret = NULL ;
+    if (bytes >= 2 * pageSize && posix_memalign(&ret, pageSize, bytes) == 0)
+    {
+      madvise(ret, bytes, MADV_HUGEPAGE) ; // It is fine if it fails
+      return ret ;
+    }
+#endif
+    return malloc(bytes) ;
   }
   
   // Translate the space usage description (TB, GB, MB, KB) to bytes

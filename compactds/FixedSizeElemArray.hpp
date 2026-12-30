@@ -99,6 +99,11 @@ public:
     _l = 0 ;
   }
   
+  void Prefetch(size_t i) const
+  {
+    CACHE_PREFETCH(_W + (i * _l >> WORDBITS_WIDTH)) ;
+  }
+
   // Get the i-th element
   uint64_t Read(size_t i) const 
   {
@@ -469,7 +474,7 @@ public:
     LOAD_VAR(fp, _size) ;
     LOAD_VAR(fp, _l) ;
     LOAD_VAR(fp, _n) ;
-    _W = Utils::MallocByBits(WORDBITS * _size) ;
+    _W = (WORD *)Utils::MallocHuge(WORDBYTES * _size) ;
     fread(_W, sizeof(_W[0]), Utils::BitsToWords(_n * _l), fp) ;
   }
 } ;

@@ -1,3 +1,4 @@
+#include <atomic>
 #include <stdio.h>
 #include <time.h>
 #include <getopt.h>
@@ -85,7 +86,7 @@ struct _threadArg
 {
   struct _Read *readBatch, *readBatch2 ;
 
-  int threadCnt ;
+  std::atomic<int> *nextRead ; // the next read to classify in the batch, shared by the threads
   int batchSize ;
 
   ReadPairMerger *readPairMerger ;
@@ -94,8 +95,6 @@ struct _threadArg
   void *classifier ; // cast to runblock and runblockonetree depending on the protein
   struct _classifierResult *results ;
   bool dust ; // dustmasking the read or not
-
-  int tid ;
 } ;
 
 int GetReadBatch(ReadFiles &reads, struct _Read *readBatch, 
@@ -237,9 +236,18 @@ void *LoadReads_Thread(void *pArg)
   pthread_exit(NULL) ;
 }
 
+// Replace the low-complexity regions of a read with N.
+void MaskRead(char *r, Dustmasker &dustmasker, std::vector<struct _dustmasker_perfect_interval> &windowIntervals, 
+    std::vector<struct _dustmasker_perfect_interval> &intervals)
+{
+  dustmasker.MaskWithBuffer(r, strlen(r), windowIntervals, intervals) ;
+  for (size_t i = 0 ; i < intervals.size() ; ++i)
+    memset(r + intervals[i].start, 'N', intervals[i].end - intervals[i].start + 1) ;
+}
+
 void *ClassifyReads_Thread(void *pArg)
 {
-  int i, j ;
+  int i ;
   struct _threadArg &arg = *((struct _threadArg *)pArg);
 
   Dustmasker dustmasker ;
@@ -248,93 +256,51 @@ void *ClassifyReads_Thread(void *pArg)
   if (!arg.protein && arg.dust)
     dustmasker.Init("ACGT") ;
 
-  for (i = 0 ; i < arg.batchSize ; ++i)
+  // Classify this number of reads together
+  const int groupSize = 32 ;
+  char *r1[groupSize], *r2[groupSize] ;
+  char *rm[groupSize], *qm[groupSize] ; // merged read pair
+  struct _classifierResult *results[groupSize] ;
+
+  int start ;
+  while ((start = arg.nextRead->fetch_add(groupSize)) < arg.batchSize)
   {
-    if (i % arg.threadCnt != arg.tid)
-      continue ;
-    
-    // Merge two read pairs
-    char *r1, *q1, *r2, *q2 ;
-    char *rm, *qm ;
-    
-    r1 = arg.readBatch[i].seq ;
-    q1 = arg.readBatch[i].qual ;
-
-    r2 = NULL ;
-    q2 = NULL ;
-    if (arg.readBatch2)
+    const int cnt = MIN(groupSize, arg.batchSize - start) ;
+    for (i = 0 ; i < cnt ; ++i)
     {
-      r2 = arg.readBatch2[i].seq ;
-      q2 = arg.readBatch2[i].qual ;
-    }
+      const struct _Read &read = arg.readBatch[start + i] ;
+      r1[i] = read.seq ;
+      r2[i] = arg.readBatch2 ? arg.readBatch2[start + i].seq : NULL ;
+      rm[i] = qm[i] = NULL ;
+      results[i] = arg.results + start + i ;
 
-    int mergeResult = 0 ;
-    if (arg.readPairMerger != NULL)
-      mergeResult = arg.readPairMerger->Merge(r1, q1, r2, q2, &rm, &qm) ;
-
-    // Dustmasking the reads
-    if (!arg.protein && arg.dust)
-    {
-      int maskRegionSize ;
-      if (mergeResult == 0)
+      // Merge two read pairs
+      if (arg.readPairMerger != NULL
+          && arg.readPairMerger->Merge(r1[i], read.qual, r2[i], arg.readBatch2 ? arg.readBatch2[start + i].qual : NULL, &rm[i], &qm[i]))
       {
-        dustmasker.MaskWithBuffer(r1, strlen(r1), dustmaskerWindowIntervals, dustmaskerIntervals) ;
-        maskRegionSize = dustmaskerIntervals.size() ;
-        for (j = 0 ; j < maskRegionSize ; ++j)
-        {
-          int start = dustmaskerIntervals[j].start ;
-          int end = dustmaskerIntervals[j].end ;
-          for (int k = start ; k <= end ; ++k)
-            r1[k] = 'N' ;
-        }
-
-        if (arg.readBatch2)
-        {
-          dustmasker.MaskWithBuffer(r2, strlen(r2), dustmaskerWindowIntervals, dustmaskerIntervals) ;
-          maskRegionSize = dustmaskerIntervals.size() ;
-          for (j = 0 ; j < maskRegionSize ; ++j)
-          {
-            int start = dustmaskerIntervals[j].start ;
-            int end = dustmaskerIntervals[j].end ;
-            for (int k = start ; k <= end ; ++k)
-              r2[k] = 'N' ;
-          }
-        }
+        r1[i] = rm[i] ;
+        r2[i] = NULL ;
       }
-      else
+
+      // Dustmasking the reads
+      if (!arg.protein && arg.dust)
       {
-        dustmasker.MaskWithBuffer(rm, strlen(rm), dustmaskerWindowIntervals, dustmaskerIntervals) ;
-        maskRegionSize = dustmaskerIntervals.size() ;
-        for (j = 0 ; j < maskRegionSize ; ++j)
-        {
-          int start = dustmaskerIntervals[j].start ;
-          int end = dustmaskerIntervals[j].end ;
-          for (int k = start ; k <= end ; ++k)
-            rm[k] = 'N' ;
-        }
+        MaskRead(r1[i], dustmasker, dustmaskerWindowIntervals, dustmaskerIntervals) ;
+        if (r2[i])
+          MaskRead(r2[i], dustmasker, dustmaskerWindowIntervals, dustmaskerIntervals) ;
       }
     }
 
-    if (mergeResult == 0)
-    {
-      if (!arg.protein)
-        ((Classifier<Sequence_RunBlock> *)arg.classifier)->Query(r1, r2, arg.results[i]) ;
-      else
-        ((Classifier<Sequence_RunBlockOneTree> *)arg.classifier)->Query(r1, r2, arg.results[i]) ;
-    }
+    if (!arg.protein)
+      ((Classifier<Sequence_RunBlock> *)arg.classifier)->QueryBatch(r1, r2, results, cnt) ;
     else
-    {
-      if (!arg.protein)
-        ((Classifier<Sequence_RunBlock> *)arg.classifier)->Query(rm, NULL, arg.results[i]) ;
-      else
-        ((Classifier<Sequence_RunBlockOneTree> *)arg.classifier)->Query(rm, NULL, arg.results[i]) ;
-      
-      free(rm) ;
-      if (qm)
-        free(qm) ;
-    }
+      ((Classifier<Sequence_RunBlockOneTree> *)arg.classifier)->QueryBatch(r1, r2, results, cnt) ;
 
-    //arg.classifier->Query(arg.readBatch[i].seq, arg.readBatch2 ? arg.readBatch2[i].seq : NULL, arg.results[i]) ;
+    for (i = 0 ; i < cnt ; ++i)
+    {
+      free(rm[i]) ;
+      free(qm[i]) ;
+    }
   }
   pthread_exit(NULL) ;
 }
@@ -633,6 +599,7 @@ int CentrifugerClass_main(int argc, char *argv[])
   classificationThreadCnt = threadCnt - useInputThread - useOutputThread ;
 
   pthread_t *threads = (pthread_t *)malloc( sizeof( pthread_t ) * classificationThreadCnt ) ;
+  std::atomic<int> nextRead(0) ;
   struct _threadArg *args = (struct _threadArg *)malloc( sizeof( struct _threadArg ) * classificationThreadCnt ) ;
   pthread_attr_t attr ;
   pthread_attr_init( &attr ) ;
@@ -640,8 +607,7 @@ int CentrifugerClass_main(int argc, char *argv[])
   
   for (i = 0 ; i < classificationThreadCnt ; ++i)
   {
-    args[i].threadCnt = classificationThreadCnt ;
-    args[i].tid = i ;
+    args[i].nextRead = &nextRead ;
     args[i].protein = protein ;
     args[i].dust = dust ;
     args[i].classifier = &classifier ;
@@ -678,6 +644,7 @@ int CentrifugerClass_main(int argc, char *argv[])
       if ( batchSize == 0 )
         break ; 
 
+      nextRead = 0 ;
       for ( i = 0 ; i < classificationThreadCnt ; ++i )
       {
         args[i].batchSize = batchSize ;
@@ -781,6 +748,7 @@ int CentrifugerClass_main(int argc, char *argv[])
       pthread_create(&inputThread, &attr, LoadReads_Thread, (void *)&inputThreadArg) ;
 
       // Process the current batch
+      nextRead = 0 ;
       for ( i = 0 ; i < classificationThreadCnt ; ++i )
       {
         args[i].readBatch = readBatch[tag] ;
@@ -904,6 +872,7 @@ int CentrifugerClass_main(int argc, char *argv[])
       
       if (batchSize[tag] > 0)
       {
+        nextRead = 0 ;
         for ( i = 0 ; i < classificationThreadCnt ; ++i )
         {
           args[i].readBatch = readBatch[tag] ;

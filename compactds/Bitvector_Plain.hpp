@@ -134,6 +134,12 @@ public:
     return Utils::BitRead(_B, i) ;
   }
 
+  void Prefetch(size_t i) const
+  {
+    CACHE_PREFETCH(_B + (i >> WORDBITS_WIDTH)) ;
+    _rank.Prefetch(i) ;
+  }
+
   // Return the number of 1s before i
   size_t Rank1(size_t i, int inclusive = 1) const
   {
@@ -216,7 +222,7 @@ public:
     
     if (_n > 0)
     {
-      _B = Utils::MallocByBits(_n) ;
+      _B = (WORD *)Utils::MallocHuge(Utils::BitsToWordBytes(_n)) ;
       fread(_B, sizeof(*_B), Utils::BitsToWords(_n), fp) ;
       _rank.Load(fp) ;
       _select.Load(fp) ;

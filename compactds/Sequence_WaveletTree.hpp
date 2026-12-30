@@ -412,6 +412,91 @@ public:
     return i + 1 ;
   }
 
+  // Prefetch the root for a query on position i
+  void Prefetch(size_t i) const
+  {
+    _T[0].v.Prefetch(i) ;
+  }
+
+  // The batch functions go through the tree level by level for all the queries. 
+  // They assume the root is already prefetched for the queries. 
+  void RankAndTestBatch(const ALPHABET *c, const size_t *p, int m, size_t *rank, bool *isC) const
+  {
+    WORD code[SEQUENCE_BATCH_SIZE] ;
+    int codeLen[SEQUENCE_BATCH_SIZE] ;
+    int node[SEQUENCE_BATCH_SIZE] ;
+    int active[SEQUENCE_BATCH_SIZE] ;
+    int i, depth, activeCnt = m ;
+    for (i = 0 ; i < m ; ++i)
+    {
+      code[i] = _alphabets.Encode(c[i], codeLen[i]) ;
+      node[i] = 0 ;
+      rank[i] = p[i] ;
+      isC[i] = true ;
+      active[i] = i ;
+    }
+
+    for (depth = 0 ; activeCnt > 0 ; ++depth)
+    {
+      int nextCnt = 0 ;
+      for (i = 0 ; i < activeCnt ; ++i)
+      {
+        const int k = active[i] ;
+        const BvClass &v = _T[node[k]].v ;
+        const int b = (code[k] >> (codeLen[k] - depth - 1)) & 1 ;
+        isC[k] = isC[k] && (v.Access(rank[k]) == b) ;
+        rank[k] = v.Rank(b, rank[k]) ;
+        if (rank[k] == 0 || depth == codeLen[k] - 1)
+          continue ;
+        --rank[k] ;
+        node[k] = _T[node[k]].children[b] ;
+        _T[node[k]].v.Prefetch(rank[k]) ;
+        active[nextCnt] = k ;
+        ++nextCnt ;
+      }
+      activeCnt = nextCnt ;
+    }
+  }
+
+  void InverseSelectBatch(const size_t *p, int m, size_t *rank, ALPHABET *c) const
+  {
+    WORD code[SEQUENCE_BATCH_SIZE] ;
+    int node[SEQUENCE_BATCH_SIZE] ;
+    int active[SEQUENCE_BATCH_SIZE] ;
+    int i, depth, activeCnt = m ;
+    for (i = 0 ; i < m ; ++i)
+    {
+      code[i] = 0 ;
+      node[i] = 0 ;
+      rank[i] = p[i] ;
+      active[i] = i ;
+    }
+
+    for (depth = 0 ; activeCnt > 0 ; ++depth)
+    {
+      int nextCnt = 0 ;
+      for (i = 0 ; i < activeCnt ; ++i)
+      {
+        const int k = active[i] ;
+        const BvClass &v = _T[node[k]].v ;
+        const int b = v.Access(rank[k]) ;
+        code[k] = (code[k] << 1) | b ;
+        rank[k] = v.Rank(b, rank[k]) ;
+        node[k] = _T[node[k]].children[b] ;
+        if (node[k] == -1)
+        {
+          c[k] = _alphabets.Decode(code[k], depth + 1) ;
+          continue ;
+        }
+        --rank[k] ;
+        _T[node[k]].v.Prefetch(rank[k]) ;
+        active[nextCnt] = k ;
+        ++nextCnt ;
+      }
+      activeCnt = nextCnt ;
+    }
+  }
+
   void PairRank(ALPHABET c, size_t i, size_t j, int inclusivei, int inclusivej, size_t &ranki, size_t &rankj) const
   {
     int l = 0 ; // l: the length of the code
