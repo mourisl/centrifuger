@@ -367,7 +367,7 @@ public:
     size_t ret = _BWT.RankAndTest(c, p, isC) ;
     if (c == _lastChr && p < _firstISA)
       ++ret ;
-    if (p == _firstISA)
+    if (UNLIKELY(p == _firstISA))
       isC = false ;
     return ret ;
   }
