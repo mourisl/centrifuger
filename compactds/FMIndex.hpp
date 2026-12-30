@@ -6,6 +6,7 @@
 #include "Alphabet.hpp"
 #include "FixedSizeElemArray.hpp"
 #include "FMBuilder.hpp"
+#include "ParallelUtils.hpp"
 
 // Auxiliary data, other than the BWT and F (alphabet partial sum), for FM index
 // Should be directly initalized through FMBuilderParam, simplifies the parameter passing
@@ -331,17 +332,21 @@ public:
 
     // L list
     _BWT.SetAlphabet(_alphabets) ;
-    _BWT.Init(BWT, n, alphabetMapping) ;
+    _BWT.InitWithThreads(BWT, n, alphabetMapping, builderParam.threadCnt) ;
     if (_auxData.printLog)
       _BWT.PrintStats() ;
 
     // F list
     _plainAlphabetPartialSum = (size_t *)calloc(alphabetSize + 1,
         sizeof(*_plainAlphabetPartialSum)) ;
-    for (i = 0 ; i < n ; ++i)
+    const size_t segmentLen = 1<<22 ;
+    ParallelUtils::ForEach(DIV_CEIL(n, segmentLen), builderParam.threadCnt, [&](size_t seg)
     {
-      ++_plainAlphabetPartialSum[BWT.Read(i)] ; 
-    }
+      std::vector<size_t> cnt(1ull<<BWT.GetElemLength(), 0) ;
+      BWT.ForEach(seg * segmentLen, MIN((seg + 1) * segmentLen, n), [&](WORD c) { ++cnt[c] ; }) ;
+      for (int c = 0 ; c < alphabetSize ; ++c)
+        __atomic_fetch_add(_plainAlphabetPartialSum + c, cnt[c], __ATOMIC_RELAXED) ;
+    }) ;
     for (i = 1 ; (int)i < alphabetSize ; ++i)
       _plainAlphabetPartialSum[i] += _plainAlphabetPartialSum[i - 1] ;
     for (i = alphabetSize ; i >= 1 ; --i)

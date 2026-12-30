@@ -77,6 +77,12 @@ public:
     _n = 0 ;
   }
 
+  // The bits can be changed before Init()
+  WORD *GetData()
+  {
+    return _B ;
+  }
+
   // Use with caution that the _rank and 
   void BitSet(size_t i)
   {

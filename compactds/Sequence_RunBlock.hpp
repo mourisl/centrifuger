@@ -176,6 +176,76 @@ private:
     return bestTag ;
   }
 
+  // Generate the elements that are not in the run blocks 
+  struct PlainBlockGenerator
+  {
+    const FixedSizeElemArray &S ;
+    const WORD *B ; // whether a block is a run block
+    size_t n, b, segmentLen ;
+
+    template <class Func>
+    void operator()(size_t seg, Func f) const
+    {
+      const size_t end = MIN((seg + 1) * segmentLen, n) ;
+      size_t i, j ;
+      for (i = seg * segmentLen ; i < end ; i = j)
+      {
+        for (j = i ; j < end && !Utils::BitRead(B, j / b) ; j += b)
+          ;
+        S.ForEach(i, MIN(j, end), f) ;
+        for ( ; j < end && Utils::BitRead(B, j / b) ; j += b)
+          ;
+      }
+    }
+  } ;
+
+  // Generate one element for each run block 
+  struct RunBlockGenerator
+  {
+    const FixedSizeElemArray &S ;
+    const WORD *B ;
+    size_t n, b, segmentLen ;
+
+    template <class Func>
+    void operator()(size_t seg, Func f) const
+    {
+      const size_t end = MIN((seg + 1) * segmentLen, n) ;
+      if (b >= n && seg > 0) // Only one block for all the segments
+        return ;
+      for (size_t i = seg * segmentLen ; i < end ; i += b)
+        if (Utils::BitRead(B, i / b))
+          f(S.Read(i)) ;
+    }
+  } ;
+
+  // Split the sequence into segments for the threads. A segment has complete blocks, unless there is only one block.
+  // Each WORD of the block indicator only belongs to one segment.
+  size_t GetSegmentLength(int threadCnt) const
+  {
+    size_t len = MAX(DIV_CEIL(_n, 8 * (size_t)threadCnt), (size_t)1<<20) ;
+    if (_blockCnt > 1)
+      len = DIV_CEIL(len, _b * WORDBITS) * _b * WORDBITS ;
+    return len ;
+  }
+
+  // Find the run blocks, and mark them on B
+  void MarkRunBlocks(const FixedSizeElemArray &S, WORD *B, size_t segmentLen, int threadCnt) const
+  {
+    if (_blockCnt == 1)
+    {
+      if (S.IsRun(0, _n))
+        Utils::BitSet(B, 0) ;
+      return ;
+    }
+    ParallelUtils::ForEach(DIV_CEIL(_n, segmentLen), threadCnt, [&](size_t seg)
+    {
+      const size_t end = MIN((seg + 1) * segmentLen, _n) ;
+      for (size_t i = seg * segmentLen ; i < end ; i += _b)
+        if (S.IsRun(i, MIN(i + _b, _n)))
+          Utils::BitSet(B, i / _b) ;
+    }) ;
+  }
+
 public:
   Sequence_RunBlock() 
   {
@@ -230,7 +300,11 @@ public:
 
   void Init(const FixedSizeElemArray &S, size_t sequenceLength, const ALPHABET *alphabetMap) 
   {
-    size_t i, j ;
+    InitWithThreads(S, sequenceLength, alphabetMap, 1) ;
+  }
+
+  void InitWithThreads(const FixedSizeElemArray &S, size_t sequenceLength, const ALPHABET *alphabetMap, int threadCnt) 
+  {
 
     _n = sequenceLength ;
     size_t alphabetSize = _alphabets.GetSize() ;
@@ -239,7 +313,6 @@ public:
       _alphabets.InitFromList(alphabetMap, strlen(alphabetMap)) ;
       alphabetSize = _alphabets.GetSize() ;
     }
-    size_t alphabetBits = Utils::Log2Ceil(alphabetSize) ;
     if (_b == 0)
       _b = ComputeBlockSize(S, sequenceLength, alphabetSize) ;
     if (_b == 1)
@@ -248,106 +321,27 @@ public:
     
     WORD *B = Utils::MallocByBits(_blockCnt) ; // block indicator 
 
-    for (i = 0 ; i < _n ; i += _b)
-    {
-      int prevc = S.Read(i) ;
-      size_t rcnt = 1 ;
-      for (j = 1 ; j < _b && i + j < _n ; ++j)
-      {
-        int c = S.Read(i + j) ;
-        if (c != prevc)
-        {
-          ++rcnt ;
-          prevc = c ;
-          break ;
-        }
-      }
-      if (rcnt == 1)
-      {
-        Utils::BitSet(B, i / _b) ;
-      }
-    }
+    const size_t segmentLen = GetSegmentLength(threadCnt) ;
+    const size_t segmentCnt = DIV_CEIL(_n, segmentLen) ;
+    MarkRunBlocks(S, B, segmentLen, threadCnt) ;
     _useRunBlock.SetSelectSpeed(DS_SELECT_SPEED_NO) ;
     _useRunBlock.Init(B, _blockCnt) ;
     
     // Split the sequence into two parts
-    FixedSizeElemArray tmpS ;
-    
-    size_t rbCount = _useRunBlock.Rank(1, _blockCnt) ;
-    if (rbCount > 0)
-      tmpS.Malloc(S.GetElemLength(), MAX(rbCount, _n - _b * (rbCount-1)) + 1) ; // The minus 1 to the rbCount is to handle the case where the last block is a run block and will overcount 
-    else
-      tmpS.Malloc(S.GetElemLength(), _n) ;
-
-    int k ; // use run block
-    for ( k = 0 ; k <= 1 ; ++k)
+    const size_t runBlockCnt = _useRunBlock.Rank(1, _blockCnt) ;
+    const bool lastIsRunBlock = Utils::BitRead(B, _blockCnt - 1) ;
+    const size_t runBlockLen = runBlockCnt * _b - (lastIsRunBlock ? _blockCnt * _b - _n : 0) ; // The last block could be shorter
+    if (_n > runBlockLen)
     {
-      size_t size = 0 ; 
-      size_t elemPerWord = size_t(WORDBITS/alphabetBits) ; // each word can hold this number of elements  
-      WORD w = 0 ; // w holding tempoary elements that will be write into tmpS in chunk
-      size_t wElem = 0 ; // How many element w is holding now
-      for (i = 0 ; i < _n ; i += _b)
-      {
-        if (Utils::BitRead(B, i / _b) != k)
-          continue ;
-        if (k == 0)
-        {
-          for (j = 0 ; j < _b && i + j < _n ; ++j)
-          {
-            w |= (S.Read(i + j) << (wElem * alphabetBits)) ;
-            ++wElem ;
-            if (wElem >= elemPerWord)
-            {
-              tmpS.PackWrite(size, w, wElem) ;
-              size += wElem ;
-              
-              w = 0 ;
-              wElem = 0 ;
-            }
-          }
-        }
-        else
-        {
-          w |= (S.Read(i) << (wElem * alphabetBits)) ;
-          ++wElem ;
-          if (wElem >= elemPerWord)
-          {
-            tmpS.PackWrite(size, w, wElem) ;
-            size += wElem ;
-
-            w = 0 ;
-            wElem = 0 ;
-          }
-        }
-      }
-
-      if (wElem > 0)
-      {
-        tmpS.PackWrite(size, w, wElem) ;
-        size += wElem ;
-
-        w = 0 ;
-        wElem = 0 ;
-      }
-      
-      tmpS.SetSize(size) ;
-      //printf("%d %d\n", _b, size) ;
-      if (k == 0)
-      {
-        if (size > 0)
-        {
-          _waveletSeq.SetSelectSpeed( DS_SELECT_SPEED_NO ) ;
-          _waveletSeq.Init(tmpS, size, alphabetMap) ;
-        }
-      }
-      else
-      {
-        if (size > 0)
-        {
-          _runBlockSeq.SetSelectSpeed( DS_SELECT_SPEED_NO ) ;
-          _runBlockSeq.Init(tmpS, size, alphabetMap) ;
-        }
-      }
+      _waveletSeq.SetSelectSpeed( DS_SELECT_SPEED_NO ) ;
+      _waveletSeq.InitFromSegments(segmentCnt, PlainBlockGenerator{S, B, _n, _b, segmentLen}, 
+          _n - runBlockLen, alphabetMap, threadCnt) ;
+    }
+    if (runBlockCnt > 0)
+    {
+      _runBlockSeq.SetSelectSpeed( DS_SELECT_SPEED_NO ) ;
+      _runBlockSeq.InitFromSegments(segmentCnt, RunBlockGenerator{S, B, _n, _b, segmentLen}, 
+          runBlockCnt, alphabetMap, threadCnt) ;
     }
     _space += _useRunBlock.GetSpace() - sizeof(_useRunBlock) ;
     _space += _waveletSeq.GetSpace() - sizeof(_waveletSeq) ;

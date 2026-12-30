@@ -47,6 +47,11 @@ public:
   }
  
   virtual void Init(const FixedSizeElemArray &S, size_t sequenceLength, const ALPHABET *alphabetMap) = 0 ;
+  // Use several threads if the sequence class supports it
+  virtual void InitWithThreads(const FixedSizeElemArray &S, size_t sequenceLength, const ALPHABET *alphabetMap, int threadCnt)
+  {
+    Init(S, sequenceLength, alphabetMap) ;
+  }
   virtual void Free() 
   {
     _n = 0 ;

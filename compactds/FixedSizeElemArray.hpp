@@ -4,6 +4,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 
+#include <utility>
 #include <vector>
 
 #include "Utils.hpp"
@@ -175,6 +176,37 @@ public:
   {
     return _W ;
   }
+
+  WORD* GetData()
+  {
+    return _W ;
+  }
+
+  void Swap(FixedSizeElemArray &b)
+  {
+    std::swap(_W, b._W) ;
+    std::swap(_size, b._size) ;
+    std::swap(_l, b._l) ;
+    std::swap(_n, b._n) ;
+  }
+
+  // Use less bits for each element. It is in place, and the released memory is returned.
+  void ShrinkElemLength(int l)
+  {
+    if (l >= _l)
+      return ;
+    size_t i ;
+    const int oldl = _l ;
+    for (i = 0 ; i < _n ; ++i)
+    {
+      WORD x = Utils::BitsRead(_W, i * oldl, (i + 1) * oldl - 1) ;
+      Utils::BitsWrite(_W, i * l, (i + 1) * l - 1, x) ;
+    }
+    _l = l ;
+    if (_n * _l % WORDBITS > 0) // The unused bits should be 0 as in Malloc
+      _W[_n * _l / WORDBITS] &= MASK(_n * _l % WORDBITS) ;
+    Resize(_n) ;
+  }
   
   // The i-th element starts from the ret-th (0-based) bit in a word
   int GetElemOffsetInWord(size_t i) const
@@ -202,6 +234,43 @@ public:
     for (j = 0 ; j < num ; ++j)
       ret = (ret << _l) + Read(i + j) ;
     return ret ;
+  }
+
+  // Call f(element) for the elements in [s, e)
+  template <class Func>
+  void ForEach(size_t s, size_t e, Func f) const
+  {
+    const size_t block = WORDBITS / _l ;
+    const WORD mask = MASK_WCHECK(_l) ;
+    while (s < e)
+    {
+      size_t cnt = MIN(block, e - s) ;
+      WORD w = PackRead(s, cnt) ;
+      s += cnt ;
+      for ( ; cnt > 0 ; --cnt)
+      {
+        f(w & mask) ;
+        w >>= (_l - 1) ; // two shifts in case _l == WORDBITS
+        w >>= 1 ;
+      }
+    }
+  }
+
+  // Whether the elements in [s, e) are the same
+  bool IsRun(size_t s, size_t e) const
+  {
+    const size_t block = WORDBITS / _l ;
+    const WORD c = Read(s) ;
+    WORD run = 0 ;
+    for (size_t i = 0 ; i < MIN(block, e - s) ; ++i)
+      run |= c << (i * _l) ;
+    for ( ; s < e ; s += block)
+    {
+      size_t cnt = MIN(block, e - s) ;
+      if (PackRead(s, cnt) != (run & MASK_WCHECK(cnt * _l)))
+        return false ;
+    }
+    return true ;
   }
 
   // Write WORD w contains num elements to the [i, i+num-1]
@@ -359,7 +428,8 @@ public:
     if (m > b._n)
       m = b._n ;
 
-    Reserve((_n + m + 2) / 2 * 3 + 1) ;
+    if (Utils::BitsToWords(_l * (_n + m)) > _size)
+      Reserve((_n + m + 2) / 2 * 3 + 1) ;
     int block = WORDBITS / _l ;
     for (i = 0 ; i < m ; i += block)
     {
