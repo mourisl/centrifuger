@@ -113,6 +113,12 @@ int main(int argc, char *argv[])
     return EXIT_FAILURE ;
   }
   
+  if (classificationFile == NULL)
+  {
+    Utils::PrintLog("Need to use -c to specify the classification result file.") ;
+    return EXIT_FAILURE ;
+  }
+
   Quantifier quantifier ;
   if (idxPrefix)
     quantifier.Init(idxPrefix) ;

@@ -9,6 +9,7 @@
 #include "compactds/Sequence_RunBlock.hpp"
 #include "compactds/Sequence_RunBlockOneTree.hpp"
 #include "compactds/SimpleVector.hpp"
+#include "FileUtils.hpp"
 
 using namespace compactds ;
 
@@ -107,7 +108,7 @@ private:
       r[j] = tmp ;
     }
     for (i = 0 ; i < len ; ++i)
-      r[i] = _compChar[(int)r[i]] ; 
+      r[i] = _compChar[(unsigned char)r[i]] ; 
   }
 
   void InferMinHitLen()
@@ -907,13 +908,13 @@ public:
  
     // .1.cfr file for FM index
     sprintf(nameBuffer, "%s.1.cfr", idxPrefix) ;
-    fp = fopen(nameBuffer, "r") ;
+    fp = FileUtils::Open(nameBuffer, "r") ;
     _fm.Load(fp) ;
     fclose(fp) ;
 
     // .2.cfr file is for taxonomy structure
     sprintf(nameBuffer, "%s.2.cfr", idxPrefix) ;
-    fp = fopen(nameBuffer, "r") ;
+    fp = FileUtils::Open(nameBuffer, "r") ;
     _taxonomy.SetNeedSeqNameToId(false) ;
     _taxonomy.Load(fp) ;
     fclose(fp) ;

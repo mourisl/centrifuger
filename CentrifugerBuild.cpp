@@ -101,10 +101,11 @@ int CentrifugerBuild_main(int argc, char *argv[])
       const int bufferSize = 4096 ;
       char *lineBuffer = (char *)malloc(sizeof(char) * bufferSize) ;
       char *fileName = (char *)malloc(sizeof(char) * bufferSize) ;
-      FILE *fpList = fopen(optarg, "r") ;
+      FILE *fpList = FileUtils::Open(optarg, "r") ;
       while (fgets(lineBuffer, bufferSize, fpList) != NULL)
       {
-        sscanf(lineBuffer, "%s", fileName) ;
+        if (sscanf(lineBuffer, "%s", fileName) != 1) // empty line
+          continue ;
         refGenomeFile.AddReadFile(fileName, false) ;
 
         if (fileListColumnCnt == 0) // Find how many columns in the file
@@ -234,6 +235,13 @@ int CentrifugerBuild_main(int argc, char *argv[])
       fmBuilderParam.precomputeWidth = 4 ;
     dust = false ;
   }
+
+  if (refGenomeFile.GetFileCount() == 0)
+  {
+    fprintf(stderr, "Need to use -r or -l to specify the reference sequence files.\n") ;
+    return EXIT_FAILURE ;
+  }
+  builder.CheckOutput(outputPrefix) ;
 
   Utils::PrintLog("Start to read in the genome files.") ; 
   builder.Build(refGenomeFile, taxonomyFile, nameTable, 

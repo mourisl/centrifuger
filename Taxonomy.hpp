@@ -11,6 +11,7 @@
 #include <iostream>
 #include <sstream>
 #include <algorithm>
+#include <set>
 
 #include <stdio.h> 
 #include <string.h>
@@ -99,6 +100,7 @@ private:
   size_t _extraSeqCnt ; // the number of sequences 
   uint8_t _taxRankNum[RANK_MAX] ;
   size_t _rootCTaxId ;// the compact tax Id for the root
+  std::set<size_t> _seqIdsNotInTree ; // sequences whose tax ID is not in the taxonomy tree. Only known when building.
 
   void InitTaxRankNum()
   {
@@ -151,20 +153,17 @@ private:
     std::ifstream taxonomy_file(taxonomy_fname.c_str(), std::ios::in);
     std::map<uint64_t, struct TaxonomyNode> tree ;
     if(taxonomy_file.is_open()) {
-      char line[1024];
-      while(!taxonomy_file.eof()) {
-        line[0] = 0;
-        taxonomy_file.getline(line, sizeof(line));
-        if(line[0] == 0 || line[0] == '#') continue;
+      std::string line;
+      while(std::getline(taxonomy_file, line)) {
+        if(line.empty() || line[0] == '#') continue;
         std::istringstream cline(line);
         uint64_t tid, parent_tid;
         char dummy; std::string rank_string;
         cline >> tid >> dummy >> parent_tid >> dummy >> rank_string;
         
         std::string temp ; // There might be rank_string with space now, e.g. acellular root
-        while(true) {
-          cline >> temp;
-          if(temp == "|" || temp == "") break;
+        while(cline >> temp) {
+          if(temp == "|") break;
           rank_string.push_back(' ');
           rank_string += temp;
         }
@@ -244,12 +243,10 @@ private:
     std::ifstream taxname_file(fname.c_str(), std::ios::in);
     _taxonomyName = new std::string[_nodeCnt] ;
     if(taxname_file.is_open()) {
-      char line[1024];
-      while(!taxname_file.eof()) {
-        line[0] = 0;
-        taxname_file.getline(line, sizeof(line));
-        if(line[0] == 0 || line[0] == '#') continue;
-        if(!strstr(line, "scientific name")) continue;  
+      std::string line;
+      while(std::getline(taxname_file, line)) {
+        if(line.empty() || line[0] == '#') continue;
+        if(line.find("scientific name") == std::string::npos) continue;
         std::istringstream cline(line);
         uint64_t tid;
         char dummy; std::string scientific_name;
@@ -259,8 +256,7 @@ private:
         uint64_t ctid = _taxIdMap.Map(tid) ;// compact tid
         std::string temp;
         
-        while(true) {
-          cline >> temp;
+        while(cline >> temp) {
           if(temp == "|") break;
           scientific_name.push_back('_');
           scientific_name += temp;
@@ -284,11 +280,9 @@ private:
     std::ifstream seqmap_file(fname.c_str(), std::ios::in);
     std::map<std::string, uint64_t> rawSeqNameMap ;
     if(seqmap_file.is_open()) {
-      char line[1024];
-      while(!seqmap_file.eof()) {
-        line[0] = 0;
-        seqmap_file.getline(line, sizeof(line));
-        if(line[0] == 0 || line[0] == '#') continue;
+      std::string line;
+      while(std::getline(seqmap_file, line)) {
+        if(line.empty() || line[0] == '#') continue;
         std::istringstream cline(line);
         uint64_t tid;
         std::string seqId;
@@ -313,20 +307,18 @@ private:
     SimpleVector<size_t> pathA ;
     SimpleVector<size_t> pathB ;
     if(seqmap_file.is_open()) {
-      char line[1024];
-      while(!seqmap_file.eof()) {
-        line[0] = 0;
-        seqmap_file.getline(line, sizeof(line));
-        if(line[0] == 0 || line[0] == '#') continue;
+      std::string line;
+      while(std::getline(seqmap_file, line)) {
+        if(line.empty() || line[0] == '#') continue;
         std::istringstream cline(line);
         uint64_t tid;
         std::string seqIdStr;
         cline >> seqIdStr >> tid ;
         if (conversionTableAtFileLevel)
         {
-          char buffer[1024] ;
-          Utils::GetFileBaseName(seqIdStr.c_str(), "fna|fa|fasta|faa", buffer) ;
-          seqIdStr = buffer ;
+          std::vector<char> buffer(seqIdStr.size() + 1) ;
+          Utils::GetFileBaseName(seqIdStr.c_str(), "fna|fa|fasta|faa", buffer.data()) ;
+          seqIdStr = buffer.data() ;
         }
         if (!_seqStrNameMap.IsIn(seqIdStr))
         {
@@ -368,7 +360,14 @@ private:
     for (std::map<std::string, uint64_t>::iterator iter = rawSeqNameMap.begin() ;
         iter != rawSeqNameMap.end() ; ++iter)
     {
-      _seqIdToTaxId[ _seqStrNameMap.Map(iter->first) ] = _taxIdMap.Map(iter->second) ; 
+      size_t seqId = _seqStrNameMap.Map(iter->first) ;
+      if (_taxIdMap.IsIn(iter->second))
+        _seqIdToTaxId[seqId] = _taxIdMap.Map(iter->second) ;
+      else
+      {
+        _seqIdToTaxId[seqId] = _rootCTaxId ;
+        _seqIdsNotInTree.insert(seqId) ;
+      }
     }
     _seqCnt = _seqStrNameMap.GetSize() ;
   }
@@ -497,9 +496,8 @@ public:
     ReadPresentTaxonomyLeafs(std::string(seqIdFile), 0, presentTax) ;
     ReadTaxonomyTree(std::string(nodesFile), presentTax) ;
     ReadTaxonomyName(std::string(namesFile), presentTax) ;
+    _rootCTaxId = FindRoot() ; // ReadSeqNameFile needs the root
     ReadSeqNameFile(std::string(seqIdFile), conversionTableAtFileLevel) ;
-  
-    _rootCTaxId = FindRoot() ;
   }
   
   void Init(const char *nodesFile, const char *namesFile)
@@ -729,7 +727,8 @@ public:
   size_t AddExtraSeqName(char *s)
   {
     size_t ret = _seqStrNameMap.Add(s) ;
-    ++_extraSeqCnt ;
+    if (ret >= _seqCnt + _extraSeqCnt) // The name could have been added before
+      ++_extraSeqCnt ;
     return ret ; 
   }
 
@@ -739,6 +738,12 @@ public:
       return _seqIdToTaxId[seqId] ;
     else
       return _nodeCnt ;
+  }
+
+  // Whether the tax ID given for this sequence is in the taxonomy tree. Only meaningful after Init with a seqid file.
+  bool IsSeqTaxIdInTree(size_t seqId)
+  {
+    return _seqIdsNotInTree.find(seqId) == _seqIdsNotInTree.end() ;
   }
 
   // Get the seq names

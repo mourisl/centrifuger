@@ -2,6 +2,7 @@
 #define _MOURISL_BUILDER_HEADER
 
 #include "ReadFiles.hpp"
+#include "FileUtils.hpp"
 #include "compactds/Sequence_Hybrid.hpp"
 #include "compactds/Sequence_RunBlock.hpp"
 #include "compactds/Sequence_RunBlockOneTree.hpp"
@@ -161,6 +162,13 @@ private:
     }
   }
 
+  static std::string GetIndexFileName(const char *outputPrefix, int i)
+  {
+    char suffix[32] ;
+    sprintf(suffix, ".%d.cfr", i) ;
+    return std::string(outputPrefix) + suffix ;
+  }
+
 public: 
   Builder() {_protein = false;}
   ~Builder() 
@@ -259,6 +267,8 @@ public:
           else
             continue ;
         }
+        else if (ignoreUncategorizedSeqs && !_taxonomy.IsSeqTaxIdInTree(seqid))
+          continue ;
         seqidBatch.push_back(seqid) ;
         totalSeqLen += refGenomeFile.GetReadLength() ;
         ++batchSize ; // valid genome sequence is added to the batch
@@ -434,39 +444,44 @@ public:
     fprintf(fp, "build_date\t%s", stime) ;
   }
 
+  // Stop before the construction, which can take days, if the index cannot be saved.
+  static void CheckOutput(const char *outputPrefix)
+  {
+    int i ;
+    for (i = 1 ; i <= 4 ; ++i)
+      FileUtils::CheckWritable(GetIndexFileName(outputPrefix, i)) ;
+  }
+
   void Save(const char *outputPrefix)
   {
-    char outputFileName[1024] ; 
-    // Convert the sampled point to seqID.
-    FILE *fpOutput ;
     // .1.cfr file is for the index
-    sprintf(outputFileName, "%s.1.cfr", outputPrefix) ;
-    fpOutput = fopen(outputFileName, "w") ;
+    std::string fileName = GetIndexFileName(outputPrefix, 1) ;
+    FILE *fpOutput = FileUtils::Open(fileName, "w") ;
     _fmIndex.Save(fpOutput) ;
-    fclose(fpOutput) ;
+    FileUtils::CloseWritten(fpOutput, fileName) ;
 
     // .2.cfr file is for taxonomy structure
-    sprintf(outputFileName, "%s.2.cfr", outputPrefix) ;
-    fpOutput = fopen(outputFileName, "w") ;
+    fileName = GetIndexFileName(outputPrefix, 2) ;
+    fpOutput = FileUtils::Open(fileName, "w") ;
     _taxonomy.Save(fpOutput) ;
-    fclose(fpOutput) ;
+    FileUtils::CloseWritten(fpOutput, fileName) ;
 
     // .3.cfr file is for sequence length
-    sprintf(outputFileName, "%s.3.cfr", outputPrefix) ;
-    fpOutput = fopen(outputFileName, "w") ;
+    fileName = GetIndexFileName(outputPrefix, 3) ;
+    fpOutput = FileUtils::Open(fileName, "w") ;
     for (std::map<size_t, size_t>::iterator iter = _seqLength.begin() ; 
         iter != _seqLength.end() ; ++iter)
     {
       size_t tmp[2] = {iter->first, iter->second} ;
       fwrite(tmp, sizeof(tmp[0]), 2, fpOutput) ;
     }
-    fclose(fpOutput) ;
+    FileUtils::CloseWritten(fpOutput, fileName) ;
 
     // .4.cfr file is tsv file for some version information
-    sprintf(outputFileName, "%s.4.cfr", outputPrefix) ;
-    fpOutput = fopen(outputFileName, "w") ;
+    fileName = GetIndexFileName(outputPrefix, 4) ;
+    fpOutput = FileUtils::Open(fileName, "w") ;
     OutputBuilderMeta(fpOutput, _fmIndex) ;
-    fclose(fpOutput) ;
+    FileUtils::CloseWritten(fpOutput, fileName) ;
   }
 } ;
 

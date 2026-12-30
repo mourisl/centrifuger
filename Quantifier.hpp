@@ -1,6 +1,7 @@
 #ifndef _MOURISL_CLASSIFIER_QUANTIFIER
 #define _MOURISL_CLASSIFIER_QUANTIFIER
 
+#include "FileUtils.hpp"
 #include "Taxonomy.hpp"
 #include "compactds/Tree_Plain.hpp"
 #include "BufferManager.hpp"
@@ -439,13 +440,13 @@ public:
     // read in the index
     _taxonomy.Free() ;
     sprintf(fileName, "%s.2.cfr", indexPrefix) ;
-    FILE *fp = fopen(fileName, "r") ;
+    FILE *fp = FileUtils::Open(fileName, "r") ;
     _taxonomy.Load(fp) ;
     fclose(fp) ;
 
     _seqLength.clear() ;
     sprintf(fileName, "%s.3.cfr", indexPrefix) ;
-    fp = fopen(fileName, "r") ;
+    fp = FileUtils::Open(fileName, "r") ;
     size_t tmp[2] ;
     while (fread(tmp, sizeof(tmp[0]), 2, fp))
       _seqLength[tmp[0]] = tmp[1] ;
@@ -471,11 +472,14 @@ public:
 
     if (sizeTable)
     {
-      FILE *fp = fopen(sizeTable, "r") ;
+      FILE *fp = FileUtils::Open(sizeTable, "r") ;
       size_t taxid ;
       size_t length ;
-      while (fscanf(fp, "%lu %lu", &taxid, &length) != EOF)
+      char line[1024] ;
+      while (fgets(line, sizeof(line), fp) != NULL)
       {
+        if (sscanf(line, "%lu %lu", &taxid, &length) != 2) // e.g. a header
+          continue ;
         _taxidLength[ _taxonomy.CompactTaxId(taxid) ] = length ;
       }
       _taxonomy.InferAllTaxLength(_taxidLength, false) ;
@@ -494,6 +498,8 @@ public:
   {
     size_t i, k ;
     size_t size = _assignments.size() ;
+    if (size == 0)
+      return 0 ;
     std::sort(_assignments.begin(), _assignments.end()) ;
     
     k = 1 ;
@@ -522,6 +528,11 @@ public:
     // read in the classificaiton result
     size_t lineCnt = 0 ;
     gzFile gzfp = strcmp(file, "-") ? gzopen(file, "r") : gzdopen(fileno(stdin), "r");
+    if (gzfp == NULL)
+    {
+      Utils::PrintLog("ERROR: cannot open the classification file %s", file) ;
+      exit(EXIT_FAILURE) ;
+    }
 
     char *line =  _buffers.Get(0, 0) ;
     char *readId = _buffers.Get(2, 0) ;
@@ -646,6 +657,11 @@ public:
 
     CoalesceAssignments() ;
     size_t assignCnt = _assignments.size() ;
+    if (assignCnt == 0)
+    {
+      Utils::PrintLog("WARNING: there are no classified reads to quantify.") ;
+      return ;
+    }
     std::vector< struct _readAssignment> subtreeAssignments ; // the assignment where the targe ID is with respect to the subtree 
 
     Tree_Plain allTree ;
