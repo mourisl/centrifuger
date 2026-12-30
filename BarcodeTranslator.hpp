@@ -41,6 +41,10 @@ class BarcodeTranslator {
     barcode_translate_table_ = kh_init(barcodeHash);
 
     gzFile barcode_translate_file = gzopen(file.c_str(), "r");
+    if (barcode_translate_file == NULL) {
+      std::cerr << "ERROR: cannot open the barcode translation file " << file << std::endl;
+      exit(EXIT_FAILURE);
+    }
     const uint32_t line_buffer_size = 512;
     char file_line[line_buffer_size];
     while (gzgets(barcode_translate_file, file_line, line_buffer_size) != NULL) {
