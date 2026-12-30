@@ -186,7 +186,7 @@ class ReadFiles
         free( seq ) ;
       if ( qual != NULL )
         free( qual ) ;
-      id = seq = qual = NULL ;
+      id = comment = seq = qual = NULL ;
       currentFpInd = 0 ;
 
       OpenFile(0) ;

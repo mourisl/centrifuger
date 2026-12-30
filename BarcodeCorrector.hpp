@@ -35,6 +35,12 @@ private:
 		}
 	}
 
+	// @return: -1 if c is not one of A,C,G,T
+	int GetNucCode(char c)
+	{
+		return (c >= 'A' && c <= 'Z') ? nucToNum[c - 'A'] : -1 ;
+	}
+
 	void InitNode(struct _trie &node)
 	{
 		for (int i = 0 ; i < 4 ; ++i)
@@ -65,18 +71,18 @@ public:
     return elemCnt ;
   }
 
-	void Insert(char *s, int weight)
+	void Insert(const char *s, int weight)
 	{
 		int i ;
-    bool newElem ;
+    bool newElem = false ;
 		struct _trie *p = &head ;
 		for (i = 0 ; s[i] ; ++i)
-			if (nucToNum[s[i] - 'A'] == -1)
+			if (GetNucCode(s[i]) == -1)
 				return ;
 	
 		for (i = 0 ; s[i] ; ++i)
 		{
-			int tag = nucToNum[s[i] - 'A'] ;
+			int tag = GetNucCode(s[i]) ;
 			if (p->next[tag] == NULL) 
 			{
 				p->next[tag] = new struct _trie ;
@@ -91,17 +97,17 @@ public:
       ++elemCnt ;
   }
 
-	int SearchAndUpdate(char *s, int weight) // Return the count after the update: -1 not found.
+	int SearchAndUpdate(const char *s, int weight) // Return the count after the update: -1 not found.
 	{
 		int i ;
 		struct _trie *p = &head ;
 		for (i = 0 ; s[i] ; ++i)
-			if (nucToNum[s[i] - 'A'] == -1)
+			if (GetNucCode(s[i]) == -1)
 				return -1 ;
 		
 		for (i = 0 ; s[i] ; ++i)
 		{
-			int tag = nucToNum[s[i] - 'A'] ;
+			int tag = GetNucCode(s[i]) ;
 			if (p->next[tag] == NULL)
 				return -1 ;
 			p = p->next[tag] ;
@@ -129,15 +135,21 @@ public:
 		
 		char buffer[256] ;
 		gzFile fp = gzopen(whitelist, "r") ;
+		if (fp == NULL)
+		{
+			fprintf(stderr, "ERROR: cannot open the barcode whitelist %s\n", whitelist) ;
+			exit(EXIT_FAILURE) ;
+		}
 		while (gzgets(fp, buffer, sizeof(buffer)) != NULL)
 		{
 			int len = strlen(buffer) ;
-			if (buffer[len - 1] == '\n')
+			while (len > 0 && (buffer[len - 1] == '\n' || buffer[len - 1] == '\r'))
 			{
 				buffer[len - 1] = '\0' ;
 				--len ;
 			}
-			barcodeFreq.Insert(buffer, 1) ;
+			if (len > 0)
+				barcodeFreq.Insert(buffer, 1) ;
 		}
 		gzclose(fp) ;
 	}
@@ -150,11 +162,11 @@ public:
 	void CollectBackgroundDistribution(ReadFiles &barcodeFile, ReadFormatter &readFormatter, int caseCnt = 2000000) 
 	{
 		int readCnt = 0 ;
-		char buffer[256] ;
+		bool inComment = readFormatter.IsInComment(FORMAT_BARCODE) ;
 		while (barcodeFile.Next())
 		{	
-			strcpy(buffer, readFormatter.Extract(barcodeFile.seq, FORMAT_BARCODE, true, true));
-			barcodeFreq.SearchAndUpdate(buffer, 1) ;
+			barcodeFreq.SearchAndUpdate(readFormatter.Extract(inComment ? barcodeFile.comment : barcodeFile.seq, 
+						FORMAT_BARCODE, true, true), 1) ;
 			readCnt += 1 ;
 			if (readCnt >= caseCnt) 
 				break ;
@@ -165,7 +177,6 @@ public:
 	// return: -1: could not correct. 0: no need for correction. 1: corrected
 	int Correct(char *barcode, char *qual)
 	{
-		char buffer[256] ;
 		if (barcodeFreq.SearchAndUpdate(barcode, 0) != -1)
 		{
 			return 0 ;
@@ -176,7 +187,7 @@ public:
 			char testChr[5] = "ACGT" ;
 			SimpleVector<struct _triple> records ;
 
-			strcpy( buffer, barcode) ;
+			std::string buffer(barcode) ;
 			for ( i = 0 ; barcode[i] ; ++i )
 			{
 				for (j = 0 ; j < 4; ++j)
@@ -184,7 +195,7 @@ public:
 					if (testChr[j] == barcode[i])
 						continue ;
 					buffer[i] = testChr[j] ;
-					int cnt = barcodeFreq.SearchAndUpdate(buffer, 0) ;
+					int cnt = barcodeFreq.SearchAndUpdate(buffer.c_str(), 0) ;
 					buffer[i] = barcode[i] ;
 
 					if (cnt != -1)

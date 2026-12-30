@@ -562,17 +562,6 @@ int CentrifugerClass_main(int argc, char *argv[])
   if (!hasUmi && readFormatter.GetSegmentCount(FORMAT_UMI) > 0)
       hasUmi = true ;
 
-  if ( hasBarcode && hasBarcodeWhitelist )
-  {
-    if (barcodeFile.GetFileCount() > 0)
-      barcodeCorrector.CollectBackgroundDistribution(barcodeFile, readFormatter) ;
-    else
-    {
-      Utils::PrintLog("Barcode whitelist has to be used with --barcode option, so cases like piping input is not supported.") ;
-      return EXIT_FAILURE ;
-    }
-  }
-
   if (readFormatter.IsInComment(FORMAT_BARCODE))
   {
     if (barcodeFile.GetFileCount() > 0)
@@ -587,6 +576,17 @@ int CentrifugerClass_main(int argc, char *argv[])
       umiFile.SetNeedComment(true) ;
     else
       reads.SetNeedComment(true) ;
+  }
+
+  if ( hasBarcode && hasBarcodeWhitelist )
+  {
+    if (barcodeFile.GetFileCount() > 0)
+      barcodeCorrector.CollectBackgroundDistribution(barcodeFile, readFormatter) ;
+    else
+    {
+      Utils::PrintLog("Barcode whitelist has to be used with --barcode option, so cases like piping input is not supported.") ;
+      return EXIT_FAILURE ;
+    }
   }
 
   if (threadCnt > 1 && readFormatter.GetSegmentCount(FORMAT_CATEGORY_COUNT) > 0)
