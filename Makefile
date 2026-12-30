@@ -26,10 +26,10 @@ centrifuger-quant: CentrifugerQuant.o
 	$(CXX) -o $@ $(LINKPATH) $(CXXFLAGS) $< $(LINKFLAGS)
 
 
-CentrifugerBuild.o: CentrifugerBuild.cpp Builder.hpp ReadFiles.hpp Taxonomy.hpp defs.h compactds/*.hpp 
-CentrifugerClass.o: CentrifugerClass.cpp Classifier.hpp ReadFiles.hpp Taxonomy.hpp defs.h ResultWriter.hpp ReadPairMerger.hpp ReadFormatter.hpp BarcodeCorrector.hpp BarcodeTranslator.hpp compactds/*.hpp 
-CentrifugerInspect.o: CentrifugerInspect.cpp Taxonomy.hpp defs.h compactds/*.hpp 
-CentrifugerQuant.o: CentrifugerQuant.cpp Quantifier.hpp Taxonomy.hpp defs.h compactds/*.hpp
+CentrifugerBuild.o: CentrifugerBuild.cpp FileUtils.hpp Builder.hpp ReadFiles.hpp Taxonomy.hpp defs.h compactds/*.hpp 
+CentrifugerClass.o: CentrifugerClass.cpp FileUtils.hpp Classifier.hpp ReadFiles.hpp Taxonomy.hpp defs.h ResultWriter.hpp ReadPairMerger.hpp ReadFormatter.hpp BarcodeCorrector.hpp BarcodeTranslator.hpp compactds/*.hpp 
+CentrifugerInspect.o: CentrifugerInspect.cpp FileUtils.hpp Taxonomy.hpp defs.h compactds/*.hpp 
+CentrifugerQuant.o: CentrifugerQuant.cpp FileUtils.hpp Quantifier.hpp Taxonomy.hpp defs.h compactds/*.hpp
 
 clean:
 	rm -f *.o centrifuger-build centrifuger centrifuger-inspect centrifuger-quant
