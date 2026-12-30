@@ -639,7 +639,7 @@ private:
   // So there is no need to use a large batch if the text is not long.
   static size_t GetBatchSize(size_t n, size_t blockSize, size_t threadCnt)
   {
-    size_t ret = MIN(blockSize * threadCnt, MAX((size_t)DIV_CEIL(n, 8), threadCnt<<20)) ;
+    size_t ret = MIN(blockSize * threadCnt, MAX((size_t)DIV_CEIL(n, 16), threadCnt<<20)) ;
     return MAX(ret, threadCnt<<12) ;
   }
 
