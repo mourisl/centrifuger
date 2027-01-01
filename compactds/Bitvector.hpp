@@ -62,6 +62,11 @@ public:
       return Rank0(i, inclusive) ;
   }
 
+  // Load the memory needed by Access(i) and Rank(i) to the cache, if the class supports it
+  void Prefetch(size_t i) const
+  {
+  }
+
   virtual void PairRank1(size_t i, size_t j, int inclusivei, int inclusivej, size_t &ranki, size_t &rankj) const
   {
     ranki = Rank1(i, inclusivei) ;

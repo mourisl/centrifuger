@@ -1,1170 +1,1083 @@
 #ifndef _MOURISL_COMPACTDS_SUFFIXARRAY_GENERATOR
 #define _MOURISL_COMPACTDS_SUFFIXARRAY_GENERATOR
 
+#include <algorithm>
+#include <atomic>
 #include <vector>
 
 #include "FixedSizeElemArray.hpp"
 #include "DifferenceCover.hpp"
-#include "Bitvector_Plain.hpp"
+#include "ParallelUtils.hpp"
 
-
-// The class handle the generation of suffix array by chunks
-// The chunk creation is based the sampled difference cover (Algorithm 11.9 from the textbook is commented out)
+// The class handles the generation of the suffix array by chunks.
+//
+// The suffixes are split into chunks by cuts, which are suffixes evenly spaced in the sorted
+// difference cover. A chunk can be extracted from the text and sorted without the other chunks, so
+// the memory is controlled by how many chunks are processed together.
+//
+// A suffix is represented by its position and a key, which is the next WORD of its text with the
+// first character in the highest bits. So most of the comparisons are on integers next to the
+// position, and the text is only accessed again for the suffixes sharing the characters in the key.
 namespace compactds {
+struct _suffixElem
+{
+  WORD key ;
+  WORD info ; // from low to high bits: 48bit for the position, 8bit for the preceding character, flags
+} ;
+
+#define SUFFIX_POS_BITS 48
+#define SUFFIX_SELECTED_FLAG (1ull<<56)
+#define SUFFIX_TIE_FLAG (1ull<<57) // same as the previous one up to the difference cover period
+
 class SuffixArrayGenerator
 {
 private:
+  // The text. It is not owned by this class.
+  const WORD *_W ;
   size_t _n ;
-  size_t _space ;
-  size_t _alphabetSize ;
-  
-  // The variables relate to generate the boundaries/_cuts 
-  size_t _b ;
-  size_t* _cuts ; // The index on T  
-  size_t _cutCnt ;
-  size_t **_cutLCP ; // self LCP for each cut
+  int _charBits ;
+  int _keyChars ; // number of characters in a key
+  int _keyBits ;
+  WORD _charMask ;
 
-  // The variables relate to the difference cover and its ISAs
+  // The variables related to the chunks. The i-th chunk is [_cuts[i], _cuts[i+1]).
+  // The first chunk has no lower bound and the last chunk has no upper bound.
+  size_t _chunkCnt ;
+  std::vector<size_t> _cuts ; // positions on the text
+  std::vector<WORD> _cutKeys ;
+  std::vector<size_t> _chunkStart ; // the index in the suffix array, has _chunkCnt + 1 elements
+
+  // _cutTable[x]: the last cut whose key is less than any key starting with bits x, 0 if there is no such cut
+  static const int _cutTableBits = 14 ; // The table should fit in the cache
+  std::vector<uint32_t> _cutTable ;
+
+  // The variables related to the difference cover
   DifferenceCover _dc ;
-  size_t *_dcISA ; // The difference cover's index should be compacted when query this ISA 
-  size_t _dcSize ; 
-  
-  // Relate to cut ============================================  
-#if 0 // The commented out codes is for Algorithm 11.9, which might be too slow for very repetitive sequence (i.e: ACGTACGTACGT....), so we have another implementation now
+  size_t _v ;
+  size_t _m ; // number of elements in a period
+  bool _vIsPower2 ;
+  int _vShift ;
+  std::vector<int> _dcs ;
+  std::vector<int> _dcIndex ; // the index of an element of the difference cover, -1 for others
+  std::vector<int> _dcBase ; // _dcBase[d] and _dcBase[d]+d are in the difference cover
+  size_t _dcSize ;
+  // The rank of the suffixes in the difference cover. Only one of them is used, depending on _dcSize.
+  uint32_t *_dcRank32 ;
+  uint64_t *_dcRank64 ;
 
-  // The functions relate to generate cut
-  int SuffixCompareCutString(const FixedSizeElemArray &T, size_t n, size_t i, const FixedSizeElemArray &s, size_t k) 
+  // Text access ====================================================
+  static size_t Pos(const struct _suffixElem &e)
   {
-    if (k == 0)
-      return 0 ;
-    else
-      return T.SubrangeCompare(i, i + k - 1, s, 0, k - 1) ;
+    return e.info & MASK(SUFFIX_POS_BITS) ;
   }
- 
-  // Count the size for each alphabet following current cut string.
-  // s: the cut string
-  // k: length of the cut string
-  void CountCutExtension(const FixedSizeElemArray &T, size_t n, const FixedSizeElemArray &s, size_t k, size_t *alphabetCounts)
+
+  // Reverse the order of the characters, and put the first one to the highest bits of a key
+  WORD ReverseChars(WORD w) const
   {
-    size_t i ;
-    memset(alphabetCounts, 0, sizeof(alphabetCounts[0]) * _alphabetSize) ;
-    for (i = 0 ; i < n - k ; i += downsample)
+#ifdef __GNUC__
+    if (_charBits == 2)
     {
-      if (!SuffixCompareCutString(T, n, i, s, k))
-        alphabetCounts[ T.Read(i + k) ] += downsample ;
+      w = ((w >> 2) & 0x3333333333333333ull) | ((w & 0x3333333333333333ull) << 2) ;
+      w = ((w >> 4) & 0x0f0f0f0f0f0f0f0full) | ((w & 0x0f0f0f0f0f0f0f0full) << 4) ;
+      return __builtin_bswap64(w) ;
     }
-  }
-  
-  // s: the cut string
-  // k: length of the cut string
-  void ExpandInCut(const FixedSizeElemArray &T, size_t n, FixedSizeElemArray &s, size_t k, size_t *chunkLens)
-  {
-    size_t* alphabetCounts = (size_t *)malloc(sizeof(size_t) * _alphabetSize) ;
-    CountCutExtension(T, n, s, k, alphabetCounts) ;
-    size_t c ;
-    for (c = 0 ; c < _alphabetSize ; ++c)
-    {
-      s.Write(k, c) ; 
-      if (alphabetCounts[c] <= b)
-      {
-        if (chunkLens[_cutCnt - 1] + alphabetCounts[c] > b)
-        {
-          _cuts[_cutCnt].InitFromOtherPrefix(s, k + 1) ;
-          ++_cutCnt ;
-          chunkLens[_cutCnt - 1] = 0 ;
-        }
-        chunkLens[_cutCnt - 1] += alphabetCounts[c] ;
-      }
-      else
-        ExpandInCut(T, n, s, k + 1, chunkLens) ;
-    }
-    free(alphabetCounts) ;
-  }
-  
-  size_t GenerateCuts(const FixedSizeElemArray &T, size_t n)
-  {
-    size_t m = DIV_CEIL(2 * n, b) ;
-    _cuts = new FixedSizeElemArray[m + 1] ;
-    size_t* chunkLens = (size_t *)malloc(sizeof(size_t) * (m + 1)) ;
-    FixedSizeElemArray s ;
-    s.Malloc(T.GetElemLength(), _n < _b ? _n : b) ;
-   
-    _cuts[0].Malloc(T.GetElemLength(), 0) ;
-    chunkLens[0] = 0 ;
-    _cutCnt = 1 ;
-    ExpandInCut(T, n, s, 0, chunkLens) ;
-    _cuts[_cutCnt].Malloc(T.GetElemLength(), 0) ;
-    printf("%d\n", _cuts[1].GetSize()) ;
-    free(chunkLens) ;
-    return _cutCnt ;
-  }
 #endif
+    WORD ret = 0 ;
+    for (int i = 0 ; i < _keyChars ; ++i, w >>= _charBits)
+      ret = (ret << _charBits) | (w & _charMask) ;
+    return ret ;
+  }
 
-  // TODO: handle the case where we don't generate difference cover
-  size_t GenerateCuts(size_t *_dcSA)
+  WORD ReadChars(size_t i, size_t cnt) const
   {
-    size_t i ;
-    size_t blockCnt = DIV_CEIL(_n, _b) ;
-    size_t stride = DIV_CEIL(_dcSize, blockCnt) ;
-    blockCnt = DIV_CEIL(_dcSize, stride) ;
-    _cutCnt = blockCnt ;
-    _cuts = (size_t *)malloc(sizeof(size_t) * (_cutCnt + 1)) ;
-    _cuts[0] = _n ;
-    for (i = stride ; i < _dcSize ; i += stride)
-    {
-      //printf("_cuts %d = %d\n", i / stride, _dcSA[i]) ;
-      _cuts[i / stride] = _dcSA[i] ;
-    }
-    _cuts[blockCnt] = _n ;
-    return _cutCnt ;
+    return Utils::BitsRead(_W, i * _charBits, (i + cnt) * _charBits - 1) ;
   }
 
-  // For each cut s, compute LCP(s, s[i:]) for i <= maxSize
-  void ComputeCutLCP(const FixedSizeElemArray &T, size_t n, size_t maxSize) 
+  // The next _keyChars characters from i, where the first character is in the lowest bits.
+  // It is padded with 0 after the end of the text.
+  WORD ReadRawKey(size_t i) const
   {
-    size_t i, j, l ;
-    _cutLCP = (size_t **)malloc(sizeof(*_cutLCP) * _cutCnt) ;
-    for (i = 0 ; i < _cutCnt ; ++i)
+    if (i + 2 * _keyChars < _n) // The next word exists, so there is no need to test whether it is needed
     {
-      size_t jopenend = n - _cuts[i] ;
-      if (jopenend > maxSize )
-        jopenend = maxSize ;
-      _cutLCP[i] = (size_t *)malloc(sizeof(_cutLCP[i][0]) * jopenend) ;
-      if (jopenend == 0)
-        continue ;
-      _cutLCP[i][0] = jopenend ;
-      for (j = 1 ; j < jopenend ; ++j) 
-      {
-        for (l = 0 ; l < jopenend - j ; ++l)
-        {
-          if (T.Read(_cuts[i] + l) != T.Read(_cuts[i] + j + l))
-            break ;
-        }
-        _cutLCP[i][j] = l ;
-      }
+      const size_t s = i * _charBits ;
+      const WORD *w = _W + s / WORDBITS ;
+      const int r = s % WORDBITS ;
+      return ((w[0] >> r) | ((w[1] << 1) << (WORDBITS - 1 - r))) & MASK_ARRAY[_keyBits] ;
     }
+    else if (i < _n)
+      return ReadChars(i, MIN((size_t)_keyChars, _n - i)) ;
+    return 0 ;
   }
-  
-  // Compare the T[i,...] with a cut ci, and adjust other auxiliary data relating
-  // rightmosti: the start position corresponding to the rightmost j 
-  // rightj: the rightmost end position
-  //   The auxiliary data is for reusing some information from the 
-  //   preiouv T[i-1,...] comparison
-  // return: sign represent T[i:n]-cut . 
-  int CompareCutUsingCutLCP(const FixedSizeElemArray &T, size_t n, size_t i, size_t ci, 
-      size_t &rightmosti, size_t &rightmostj)
+
+  // The key of T[i..].
+  WORD ReadKey(size_t i) const
   {
-    size_t j ; // position on T
-    size_t cpos ; // position on cut
-    size_t overlap = 0 ;
-    size_t cutLen = n - _cuts[ci] ;
-    if (i == _cuts[ci])
-      return 0 ; // return 0 for equal
-    //if (i == 15 && ci == 6)
-    //  printf("> %d %d %d\n", i, rightmosti, rightmostj) ;
-
-    if (cutLen > (size_t)_dc.GetV())
-      cutLen = _dc.GetV() ;
-    if (rightmostj > 0 && i <= rightmostj)  // i<=rightmostj? 
-    {
-      overlap = _cutLCP[ci][i - rightmosti] ;  
-      if (rightmostj <= i + overlap - 1) // we may need to update the range 
-      {
-        /*for (j = rightmostj + 1, cpos = rightmostj - i + 1 ; 
-            j < n && cpos < cutLen; ++j, ++cpos)
-        {
-          if (T.Read(j) != T.Read(_cuts[ci] + cpos))
-            break ;
-        }
-        --j ; --cpos ; 
-        rightmostj = j ;
-        rightmosti = i ;*/
-        size_t localMatchCnt = T.PrefixMatchLen(rightmostj + 1, n - 1, 
-            T, _cuts[ci] + rightmostj - i + 1, _cuts[ci] + cutLen - 1) ;
-        rightmosti = i ;
-        j = (rightmostj + 1) + localMatchCnt - 1 ;
-        rightmostj = j ;
-        cpos = j - i ;
-      }
-      else
-      {
-        return (int)T.Read(i + overlap) - T.Read(_cuts[ci] + overlap) ;
-      }
-    }
-    else
-    {
-      /*for (j = i, cpos = 0 ; j < n && cpos < cutLen ; ++j, ++cpos)
-        if (T.Read(j) != T.Read(_cuts[ci] + cpos))
-          break ;
-      //printf("%d %d %d. %d\n", i, ci, _cuts[ci], cpos) ;
-      if (cpos == 0)
-        return T.Read(j) - T.Read(_cuts[ci] + cpos) ;
-
-      --j; --cpos ;
-      rightmostj = j ;
-      rightmosti = i ;*/
-
-      size_t localMatchCnt = T.PrefixMatchLen(i, n - 1, 
-          T, _cuts[ci], _cuts[ci] + cutLen - 1) ;
-      if (localMatchCnt == 0)
-        return T.Read(i) - T.Read(_cuts[ci]) ;
-      j = i + localMatchCnt - 1 ;
-      rightmostj = j ;
-      cpos = localMatchCnt - 1 ;
-      rightmosti = i ;
-    }
-    
-    if (j == n - 1 && cpos == n - _cuts[ci] - 1)
-      return 0 ;
-    else if (j == n - 1)
-      return -1 ;
-    else if (cpos == n - _cuts[ci] - 1)
-      return 1 ;
-    else
-    {
-      int cmp = T.Read(j + 1) - T.Read(_cuts[ci] + cpos + 1) ;
-      if (cmp == 0)
-        return CompareSuffixWithDC(i, _cuts[ci], n) ;
-      else
-        return cmp ;
-    }
+    return ReverseChars(ReadRawKey(i)) ;
   }
 
-  // Relate to suffix sorting ============================================  
-  void Swap(size_t &a, size_t &b)
-  {
-    size_t tmp ;
-    tmp = a ; a = b ; b = tmp ;
-  }
-
-  // Compare T[a:] and T[b:] directly with DC, which assumes their first
-  //  v prefix are matched
-  // @return: sign(T[a:]-T[b:])
-  int CompareSuffixWithDC(size_t a, size_t b, size_t n)
-  {    
-    if (a == b)
-      return 0 ;
-    int delta = _dc.Delta(a, b) ;
-    int compare = 0 ;
-    if (a + delta >= n)
-      compare = 1 ;
-    else if (b + delta >= n)
-      compare = -1 ;
-    else
-    {
-      size_t aisa = _dcISA[ _dc.CompactIndex(a + delta) ] ;
-      size_t bisa = _dcISA[ _dc.CompactIndex(b + delta) ] ;
-      if (aisa < bisa)
-        compare = -1 ;
-      else 
-        compare = 1 ;
-    }
-    return compare ;
-  }
-
-  // Use difference cover to quick sort the SA. We don't need to pass T now  
-  void QSortWithDC(size_t *sa, size_t m, size_t s, size_t e, size_t n)
+  // Call f(i, key, preceding character) for every i in [s, e)
+  template <class Func>
+  void ScanKeys(size_t s, size_t e, Func f) const
   {
     if (s >= e)
       return ;
-    // Partition
-    Swap(sa[s], sa[(s + e)/2]) ;
-    size_t pivot = sa[s] ; // pivot is the median element
-    size_t pi, pj ; // partiation indexes
-    pi = s + 1; // pi points to the current process element
-    pj = e + 1 ; // pj points the first element of the second chunk
-    while (pi < pj)
+    WORD key = ReadKey(s) ;
+    WORD prev = ReadChars(s == 0 ? _n - 1 : s - 1, 1) ;
+    size_t next = s + _keyChars ;
+    WORD buffer = 0 ;
+    int buffered = 0 ;
+    const int charBits = _charBits ;
+    const WORD charMask = _charMask ;
+    const WORD keyMask = MASK_ARRAY[_keyBits] ;
+    for (size_t i = s ; i < e ; ++i)
     {
-      int comparePivot = CompareSuffixWithDC(sa[pi], pivot, n) ;
-
-      if (comparePivot < 0)
-        ++pi ;
-      else
+      f(i, key, prev) ;
+      prev = key >> (_keyBits - charBits) ;
+      if (buffered == 0)
       {
-        Swap(sa[pi], sa[pj - 1]) ;
-        --pj ;
+        buffer = 0 ;
+        if (next < _n)
+          buffer = ReadChars(next, MIN((size_t)_keyChars, _n - next)) ;
+        next += _keyChars ;
+        buffered = _keyChars ;
       }
-    }
-    Swap(sa[s], sa[pi - 1]) ;
-    if (pi > 2)
-      QSortWithDC(sa, m, s, pi - 2, n) ;
-    QSortWithDC(sa, m, pi, e, n) ;
-  }
-
-  // Compare two SA's in the same h-group
-  // sai: SA[i], saj: SA[j]
-  // return: sign(T[sai..] - T[saj..]), i.e. sign(rank[sa[i+h]] - rank[sa[j+h]])
-  int CompareMultikeyQSortForLSandDC(size_t *rank, size_t n, size_t sai, size_t saj, size_t h)
-  {
-    if (sai == saj)
-      return 0 ;
-    if (sai + h >= _n && saj + h >= _dcSize)
-      return (sai + h > saj + h) ? -1 : 1 ; 
-    else if (sai + h >= n && saj + h < n)
-      return -1 ;
-    else if (sai + h < n && saj + h >= n)
-      return 1 ;
-    else
-    {
-      size_t rih = rank[ _dc.CompactIndex(sai + h) ] ;
-      size_t rjh = rank[ _dc.CompactIndex(saj + h) ] ;
-      if (rih == rjh)
-        return 0 ;
-      else
-        return rih > rjh ? 1 : -1 ; 
+      key = ((key << charBits) & keyMask) | (buffer & charMask) ;
+      buffer >>= charBits ;
+      --buffered ;
     }
   }
 
-  // The internal same-rank q sort for the Larsson-Sadakane SA sorting's h groupd
-  // Sort SA[s..e] inclusive, using their +h as the value to sort
-  // This sort NO need to be stable! The entries with the same value will have the same rank.
-  void MultikeyQSortForLSandDC(size_t *sa, size_t *rank, size_t n, size_t s, size_t e, size_t h, size_t *newRank)
+  // Difference cover ===============================================
+  void InitDifferenceCoverTables()
   {
-    if (s > e)
-      return ;
-    if (s == e)
-    {
-      newRank[ _dc.CompactIndex(sa[s]) ] = s ;
-      return ;
-    }
-
-    size_t i ;
-    /*if (e - s + 1 <= 5) // Use select sort for short intervals, but seems not useful in my implementation
-    {
-      size_t j ;
-      size_t r = e ; // track the rank
-      for (i = e ; i >= s && i <= e ; --i) // for right to left so the update of newRank is easier
-      {
-        for (j = s ; j < i ; ++j)
-          if (CompareMultikeyQSortForLSandDC(rank, n, sa[i], sa[j], h) < 0)
-            Swap(sa[i], sa[j]) ;
-
-        if (i < e 
-            && CompareMultikeyQSortForLSandDC(rank, n, sa[i], sa[i + 1], h) == 0)
-          newRank[ _dc.CompactIndex(sa[i]) ] = r ;
-        else
-        {
-          newRank[ _dc.CompactIndex(sa[i]) ] = i ;
-          r = i ;
-        }
-      }
-      return ;
-    }*/
-
-    // Partition
-    size_t pivot = sa[(s+e)/2] ;
-    size_t pi, pj, pk ; // partiation indexes
-    pi = s ; // pi points to the first element of the middle chunk
-    pj = s ; // pj is the current element
-    pk = e ; // pk points the last element of the middle chunk
-    while (pj <= pk)
-    {
-      int comparePivot = CompareMultikeyQSortForLSandDC(rank, n, sa[pj], pivot, h) ;
-
-      if (comparePivot == -1) // less than pivot
-      {
-        Swap(sa[pi], sa[pj]) ;
-        ++pi ; ++pj ;
-      }
-      else if (comparePivot == 1)
-      {
-        Swap(sa[pj], sa[pk]) ;
-        if (pk == 0)
-          break ;
-        --pk ;
-      }
-      else
-        ++pj ;
-    }
-    //printf("===%d %d. %d %d %d\n", s, e, pi, pj, pk) ;
-
-    if (pi >= 1)
-      MultikeyQSortForLSandDC(sa, rank, n, s, pi - 1, h, newRank) ;
-    for (i = pi ; i <= pk ; ++i)
-      newRank[ _dc.CompactIndex(sa[i]) ] = pk ;
-    MultikeyQSortForLSandDC(sa, rank, n, pj, e, h, newRank) ;
-  } 
-
-  // Sort T, and only consider the positions in sa[s..e], and total size of sa is m 
-  // s, e: the range for sa
-  // d: the preifx already matched in T[s..e], kind of as depth.
-  // dcStrategy: how to use the difference cover. 0-no _dc, 1-use _dc, 2-return when reach _dcv
-  void MultikeyQSort(const FixedSizeElemArray &T, size_t n, size_t *sa, size_t m, size_t s, size_t e, size_t d, int dcStrategy, size_t *alphabetCounts)
-  {
-    if (s >= e)
-      return ;
-    if (dcStrategy != 0 && d >= (size_t)_dc.GetV())
-    {
-      if (dcStrategy == 2)
-        return ;
-      else if (dcStrategy == 1)
-      {
-        // We now use compare the suffix using difference cover
-        QSortWithDC(sa, m, s, e, n) ;
-        return ;
-      }
-    }
-
     size_t i, j ;
-    size_t tmp ;
-    
-    size_t shortRangeDTarget = (size_t)_dc.GetV() ; // Set a large value, so it is ineffective when the range is not short.
-    if (dcStrategy == 1 && s + 3 >= e) // very few element (4 for now), then we check whether the difference cover is effective, if so, we can use insert sort
+    _v = _dc.GetV() ;
+    _vIsPower2 = ((_v & (_v - 1)) == 0) ;
+    _vShift = Utils::Log2Ceil(_v) ;
+
+    std::vector<size_t> list(_v) ;
+    _m = _dc.GetDiffCoverList(_v, list.data()) ;
+    _dcs.assign(list.begin(), list.begin() + _m) ;
+    _dcIndex.assign(_v, -1) ;
+    for (i = 0 ; i < _m ; ++i)
+      _dcIndex[_dcs[i]] = i ;
+    _dcBase.assign(_v, 0) ;
+    for (i = 0 ; i < _m ; ++i)
+      for (j = 0 ; j < _m ; ++j)
+        _dcBase[(_dcs[j] - _dcs[i] + _v) % _v] = _dcs[i] ;
+  }
+
+  size_t DivV(size_t i) const { return _vIsPower2 ? i >> _vShift : i / _v ; }
+  size_t ModV(size_t i) const { return _vIsPower2 ? i & (_v - 1) : i % _v ; }
+
+  // The index of position i, which should be in the difference cover, among all the difference cover positions
+  size_t CompactIndex(size_t i) const
+  {
+    return DivV(i) * _m + _dcIndex[ModV(i)] ;
+  }
+
+  size_t CompactIndexToPos(size_t i) const
+  {
+    return i / _m * _v + _dcs[i % _m] ;
+  }
+
+  // The smallest known d that i+d and j+d are both in the difference cover
+  size_t Delta(size_t i, size_t j) const
+  {
+    int v = _v ;
+    int ri = ModV(i) ;
+    int rj = ModV(j) ;
+    int d = rj - ri ;
+    int a = _dcBase[d < 0 ? d + v : d] - ri ;
+    int b = _dcBase[d > 0 ? v - d : -d] - rj ;
+    if (a < 0)
+      a += v ;
+    if (b < 0)
+      b += v ;
+    return MIN(a, b) ;
+  }
+
+  WORD DcRank(size_t i) const
+  {
+    return _dcRank32 != NULL ? _dcRank32[i] : _dcRank64[i] ;
+  }
+
+  // Whether T[a..] < T[b..]. They should be different positions and share the first
+  // Delta(a, b) characters, where the characters after the end of the text are regarded as 0.
+  bool LessByRank(size_t a, size_t b) const
+  {
+    size_t delta = Delta(a, b) ;
+    if (MAX(a, b) + delta >= _n) // The shorter one is the prefix of the other
+      return a > b ;
+    return DcRank(CompactIndex(a + delta)) < DcRank(CompactIndex(b + delta)) ;
+  }
+
+  // Whether T[a..] < T[b..], when they share the first d characters
+  bool LessSuffix(size_t a, size_t b, size_t d) const
+  {
+    size_t delta = Delta(a, b) ;
+    for ( ; d < delta ; d += _keyChars)
     {
-      size_t maxDelta = 0 ;
-      for (i = s ; i < e ; ++i)
+      if (MAX(a, b) + d + _keyChars <= _n)
       {
-        for (j = i + 1 ; j <= e ; ++j)
+        WORD wa = ReadRawKey(a + d) ;
+        WORD wb = ReadRawKey(b + d) ;
+        if (wa != wb)
         {
-          tmp = _dc.Delta(sa[i], sa[j]) ;
-          if (tmp > maxDelta) 
-            maxDelta = tmp ;
+          int shift = Utils::CountTrailingZeros(wa ^ wb) / _charBits * _charBits ;
+          return ((wa >> shift) & _charMask) < ((wb >> shift) & _charMask) ;
         }
       }
-      
-      shortRangeDTarget = maxDelta ;
+      else
+      {
+        WORD ka = ReadKey(a + d) ;
+        WORD kb = ReadKey(b + d) ;
+        if (ka != kb)
+          return ka < kb ;
+        return a > b ; // The end of the text is smaller than any character
+      }
     }
+    return LessByRank(a, b) ;
+  }
 
-    // Find pivot
-    size_t pivot = 0 ;
-    
-    // quick check whether every suffix is the same using blocks
-    //  Now it will also reach to the point where the differnece happens
-    const int alphabetBits = T.GetElemLength() ;
-    const int block = WORDBITS / alphabetBits ;
+  // Sorting =====================================================
+  static bool CompKey(const struct _suffixElem &a, const struct _suffixElem &b)
+  {
+    return a.key < b.key ;
+  }
+
+  static void InsertionSortByKey(struct _suffixElem *a, size_t m)
+  {
+    for (size_t i = 1 ; i < m ; ++i)
+    {
+      struct _suffixElem e = a[i] ;
+      size_t j = i ;
+      for ( ; j > 0 && e.key < a[j - 1].key ; --j)
+        a[j] = a[j - 1] ;
+      a[j] = e ;
+    }
+  }
+
+  // In-place radix sort from the highest bits. Bits higher than shift+8 are the same.
+  static void RadixSortByKey(struct _suffixElem *a, size_t m, int shift)
+  {
+    size_t start[257] ;
+    size_t next[256] ;
+    int i ;
     while (1)
     {
-      if ((dcStrategy != 0 && d >= (size_t)_dc.GetV())
-          || (dcStrategy == 1 && s + 3 >= e && d >= shortRangeDTarget))
+      memset(start, 0, sizeof(start)) ;
+      for (size_t j = 0 ; j < m ; ++j)
+        ++start[((a[j].key >> shift) & 255) + 1] ;
+      if (start[((a[0].key >> shift) & 255) + 1] < m)
         break ;
-      bool passEnd = false ; // any suffix pass the end of the T
-      WORD foundw = 0 ;
-      if (sa[s] + d + block - 1 < n)
-        foundw = T.PackRead(sa[s] + d, block) ;
-      else
-        passEnd = true ;
-      
-      int skipSize = block ;
-      if (!passEnd)
-      {
-        for (i = s + 1 ; i <= e ; ++i)
-        {
-          if (sa[i] + d + block - 1 < n)
-          {
-            WORD w = T.PackRead(sa[i] + d, block) ;
-            if (w != foundw)
-            {
-              int prefixLen = Utils::CountTrailingZeros(w ^ foundw) / alphabetBits;
-              if (prefixLen < skipSize)
-              {
-                skipSize = prefixLen ;
-                if (skipSize == 0) // No shared prefix at all for this range, so we don't need to check future elements
-                  break ;
-              }
-            }
-          }
-          else
-          {
-            //if (passEnd == false) // why I allow the first one to pass the end in the original implementation?
-            passEnd = true ;
-            break ;
-          }
-        }
-      }
-      
-      if (!passEnd && skipSize >= block)
-        d += block ;
-      else
-      {
-        if (!passEnd)
-          d += skipSize ;
-        break ;
-      }
-    }
-
-    // We can use insert sort if the shared prefix (d) is long enough for the short range case
-    // If the range already satisfy the d target, the while loop above
-    // actually won't happen. So we don't need this insert sort before
-    // the loop, with the same speed.
-    if (dcStrategy == 1 && s + 3 >= e
-        && d >= shortRangeDTarget)
-    {
-      for (i = s ; i < e ; ++i)
-      {
-        size_t minTag = i ;
-        for (j = i + 1 ; j <= e ; ++j)
-        {
-          if (CompareSuffixWithDC(sa[j], sa[minTag], n) < 0)
-            minTag = j ;
-        }
-
-        Swap(sa[i], sa[minTag]) ;
-      }
-      return ;    
-    }
-
-    // Real search
-    while (1)
-    {
-      if (dcStrategy != 0 && d >= (size_t)_dc.GetV())
-        break ;
-      
-      memset(alphabetCounts, 0, sizeof(alphabetCounts[0]) * (_alphabetSize + 1)) ;
-      for (i = s ; i <= e ; ++i)
-      {
-        if (sa[i] + d < n)
-          ++alphabetCounts[T.Read(sa[i] + d) + 1] ;
-        else
-          ++alphabetCounts[0] ;
-      }
-      if (alphabetCounts[0] == e - s + 1)
+      if (shift == 0)
         return ;
-      tmp = 0 ;
-      for (i = 0 ; i <= _alphabetSize ; ++i)
+      shift = MAX(shift - 8, 0) ;
+    }
+    for (i = 0 ; i < 256 ; ++i)
+    {
+      start[i + 1] += start[i] ;
+      next[i] = start[i] ;
+    }
+    for (i = 0 ; i < 256 ; ++i)
+    {
+      while (next[i] < start[i + 1])
       {
-        if (alphabetCounts[i] > 0)
-          ++tmp ;
+        struct _suffixElem e = a[next[i]] ;
+        int c = (e.key >> shift) & 255 ;
+        while (c != i)
+        {
+          std::swap(e, a[next[c]]) ;
+          ++next[c] ;
+          c = (e.key >> shift) & 255 ;
+        }
+        a[next[i]] = e ;
+        ++next[i] ;
       }
-      if (tmp == 1) // the next character is the same for all the suffixes in the range
+    }
+    if (shift == 0)
+      return ;
+    for (i = 0 ; i < 256 ; ++i)
+      SortByKey(a + start[i], start[i + 1] - start[i], MAX(shift - 8, 0)) ;
+  }
+
+  static void SortByKey(struct _suffixElem *a, size_t m, int shift)
+  {
+    if (m <= 24)
+      InsertionSortByKey(a, m) ;
+    else if (m <= 512)
+      std::sort(a, a + m, CompKey) ;
+    else
+      RadixSortByKey(a, m, shift) ;
+  }
+
+  static void SortByKey(struct _suffixElem *a, size_t m)
+  {
+    int shift = 0 ;
+    if (m > 512) // Skip the shared highest bits
+    {
+      WORD diff = 0 ;
+      for (size_t i = 1 ; i < m ; ++i)
+        diff |= a[i].key ^ a[0].key ;
+      if (diff == 0)
+        return ;
+      shift = MAX(Utils::CountBits(diff) - 8, 0) ;
+    }
+    SortByKey(a, m, shift) ;
+  }
+
+  size_t MaxDelta(const struct _suffixElem *a, size_t m) const
+  {
+    size_t ret = 0 ;
+    for (size_t i = 0 ; i < m ; ++i)
+      for (size_t j = i + 1 ; j < m ; ++j)
+        ret = MAX(ret, Delta(Pos(a[i]), Pos(a[j]))) ;
+    return ret ;
+  }
+
+  // Move the suffixes with at most d characters to the front in the right order. 
+  // The keys are padded, so these suffixes can have the same keys as the others.
+  // @return: the number of such suffixes
+  size_t SortEndedSuffixes(struct _suffixElem *a, size_t m, size_t d) const
+  {
+    const size_t n = _n ;
+    struct _suffixElem *end = std::partition(a, a + m, [n, d](const struct _suffixElem &x) { return Pos(x) + d >= n ; }) ;
+    // The shorter suffix is smaller
+    std::sort(a, end, [](const struct _suffixElem &x, const struct _suffixElem &y) { return Pos(x) > Pos(y) ; }) ;
+    return end - a ;
+  }
+
+  // Sort the suffixes that share the first d characters, except that some of them could have ended.
+  // dcRankReady: false when sorting the difference cover itself. Then the suffixes sharing
+  //   the first _v characters are marked as ties.
+  void SortSharedPrefix(struct _suffixElem *a, size_t m, size_t d, bool dcRankReady) const
+  {
+    size_t i, j ;
+    const size_t smallSize = 8 ;
+    size_t stop = _v ; // The difference cover can give the order from this depth.
+    while (m > 1)
+    {
+      if (dcRankReady && m == 2)
       {
-        ++d ;
+        if (!LessSuffix(Pos(a[0]), Pos(a[1]), d))
+          std::swap(a[0], a[1]) ;
+        return ;
+      }
+      if (dcRankReady && m <= smallSize && stop == _v)
+        stop = MaxDelta(a, m) ;
+
+      if (d >= stop)
+      {
+        size_t endedCnt = SortEndedSuffixes(a, m, d) ;
+        a += endedCnt ;
+        m -= endedCnt ;
+        if (dcRankReady)
+          std::sort(a, a + m, [this](const struct _suffixElem &x, const struct _suffixElem &y)
+              { return Pos(x) != Pos(y) && LessByRank(Pos(x), Pos(y)) ; }) ;
+        else
+          for (i = 1 ; i < m ; ++i)
+            a[i].info |= SUFFIX_TIE_FLAG ;
+        return ;
+      }
+
+      WORD diff = 0 ;
+      size_t endedCnt = 0 ;
+      for (i = 0 ; i < m ; ++i)
+      {
+        if (i + 8 < m)
+          CACHE_PREFETCH(_W + (Pos(a[i + 8]) + d) * _charBits / WORDBITS) ;
+        size_t p = Pos(a[i]) + d ;
+        if (p >= _n)
+          ++endedCnt ;
+        a[i].key = ReadRawKey(p) ;
+        diff |= a[i].key ^ a[0].key ;
+      }
+
+      if (endedCnt > 0)
+      {
+        SortEndedSuffixes(a, m, d) ;
+        a += endedCnt ;
+        m -= endedCnt ;
         continue ;
       }
 
-      tmp = 0 ;
-      for (i = 0 ; i <= _alphabetSize ; ++i)
-      {
-        tmp += alphabetCounts[i] ;
-        if (tmp >= (e - s + 1) / 2)
-          break ;
-      }
-      pivot = i ; // pivot character
-      if (pivot > 0)
-        --pivot ;
-      break ;
-    }
-    
-    // Partition
-    size_t pi, pj, pk ; // partiation indexes
-    pi = s ; // pi points to the first element of the middle chunk
-    pj = s ; // pj is the current element
-    pk = e ; // pk points the last element of the middle chunk
-    while (pj <= pk)
-    {
-      int comparePivot = 0 ;
-      if (sa[pj] + d >= n)
-        comparePivot = -1 ;
-      else
-      {
-        size_t c = T.Read(sa[pj] + d) ;
-        if (c < pivot)
-          comparePivot = -1 ;
-        else if (c == pivot)
-          comparePivot = 0 ;
-        else
-          comparePivot = 1 ;
-      }
+      d += _keyChars ;
+      if (diff == 0)
+        continue ;
+      for (i = 0 ; i < m ; ++i)
+        a[i].key = ReverseChars(a[i].key) ;
+      SortByKey(a, m) ;
 
-      if (comparePivot == -1)
+      // Recursion on the groups with the same key. Leave the largest one to this loop, so the recursion is not deep.
+      size_t largest = 0, largestSize = 1 ;
+      for (i = 0 ; i < m ; i = j)
       {
-        Swap(sa[pi], sa[pj]) ;
-        ++pi ; ++pj ;
+        for (j = i + 1 ; j < m && a[j].key == a[i].key ; ++j)
+          ;
+        if (j - i > largestSize)
+        {
+          if (largestSize > 1)
+            SortSharedPrefix(a + largest, largestSize, d, dcRankReady) ;
+          largest = i ;
+          largestSize = j - i ;
+        }
+        else if (j - i > 1)
+          SortSharedPrefix(a + i, j - i, d, dcRankReady) ;
       }
-      else if (comparePivot == 1)
-      {
-        Swap(sa[pj], sa[pk]) ;
-        if (pk == 0)
-          break ;
-        --pk ;
-      }
-      else
-        ++pj ;
+      a += largest ;
+      m = largestSize ;
     }
-    
-    // Recursive sorting
-    if (pi >= 1)
-      MultikeyQSort(T, n, sa, m, s, pi - 1, d, dcStrategy, alphabetCounts) ;
-    MultikeyQSort(T, n, sa, m, pi, pk, d + 1, dcStrategy, alphabetCounts) ;
-    MultikeyQSort(T, n, sa, m, pj, e, d, dcStrategy, alphabetCounts) ;
   }
 
-  // Sort the suffixes in the difference cover using Manber-Myers algorithm
-  // @return: the suffix array of the difference cover
-  size_t *SortSuffixInDCWithMM(const FixedSizeElemArray &T, size_t n)
+  // Add the number of suffixes starting with each prefix of prefixWidth characters.
+  // a is sorted by the keys, which are for the first characters of the suffixes.
+  void CountPrefix(const struct _suffixElem *a, size_t m, int prefixWidth, std::pair<size_t, size_t> *prefixCount) const
   {
-    size_t i, k ;
-    size_t *sa ;
-    size_t *rank ; // rank of a suffix consider the prefix of size k, allowing ties
-    size_t *nextBuffer ; // buffer for next iteration (double expanded) information
-    size_t *count ; // cumulative rank count 
-    size_t maxRank ; // distinct ranks
-    size_t dci ; // compacted difference cover index
-    int v = _dc.GetV() ;
-    
-    sa = (size_t *)malloc(sizeof(size_t) * _dcSize) ;
-    rank = (size_t *)malloc(sizeof(size_t) * _dcSize) ;
-    nextBuffer = (size_t *)malloc(sizeof(size_t) * _dcSize) ;
-    count = (size_t *)malloc(sizeof(size_t) * _dcSize) ;
-    
-    // Sort by their first v characters
-    // It has to be at least v characters, and v is a multiple of 2. 
-    // This is because the following Manber-Myers algorithm (or Larsson-Sadakane) 
-    //  needs to start at k=v, so the +k is also in the difference cover.
-    //Utils::PrintLog("SA sort start") ;
-    _dc.GetDiffCoverList(n, sa) ;
-    size_t *alphabetCounts = (size_t *)malloc(sizeof(size_t) * (_alphabetSize + 1)) ;
-    MultikeyQSort(T, n, sa, _dcSize, 0, _dcSize - 1, 0, /*dcStrategy=*/2, alphabetCounts) ;
-    free(alphabetCounts) ; 
-    //Utils::PrintLog("SA sort MultikeyQSort finishes") ;
-    
-    maxRank = 0 ;
-    count[0] = 0 ;
-    for (i = 0 ; i < _dcSize ; ++i)
+    size_t i, j ;
+    const int shift = _keyBits - prefixWidth * _charBits ;
+    for (i = 0 ; i < m ; i = j)
     {
-      if (i > 0 && T.SubrangeCompare( sa[i - 1], sa[i - 1] + v - 1, T, sa[i], sa[i] + v - 1))
-      {
-        ++maxRank ;
-        count[maxRank] = 0 ;
-      }
-      dci = _dc.CompactIndex( sa[i] ) ; 
-      rank[dci] = maxRank ;
-      ++count[maxRank] ;
+      const WORD prefix = a[i].key >> shift ;
+      for (j = i + 1 ; j < m && (a[j].key >> shift) == prefix ; ++j)
+        ;
+      // A prefix can be in several chunks
+      __atomic_fetch_add(&prefixCount[prefix].second, j - i, __ATOMIC_RELAXED) ;
     }
-    for (i = 1 ; i <= maxRank ; ++i)
-      count[i] += count[i - 1] ; 
-
-    // Sorting difference cover using Manber-Myers algorithm 
-    size_t *tmpSwap ;
-    for (k = v ; k < n /*&& maxRank < _dcSize - 1*/ ; k <<= 1)
-    {
-      // Get the new SA, nextBuffer serves as the next SA 
-      size_t ri ; // reverse i
-      for (ri = 0 ; ri < _dcSize; ++ri)
-      {
-        i = _dcSize - 1 - ri ;
-
-        //dci = _dc.CompactIndex( sa[i] ) ;
-        if (sa[i] >= n - k)
-          nextBuffer[i] = sa[i] ;
-        if (sa[i] < k)
-          continue ;
-        size_t kbeforeDci = _dc.CompactIndex(sa[i] - k) ;
-        nextBuffer[ count[ rank[kbeforeDci] ] - 1 ] = sa[i] - k ;
-        --count[ rank[kbeforeDci] ] ;
-      }
-      //memcpy(sa, nextBuffer, sizeof(sa[0]) * _dcSize) ;
-      tmpSwap = sa ;
-      sa = nextBuffer ;
-      nextBuffer = tmpSwap ;
-
-      // Update the rank, nextBuffer serves as the next rank.
-      maxRank = 0 ;
-      count[0] = 0 ;
-      size_t prevDci = 0 ;
-      for (i = 0 ; i < _dcSize ; ++i)
-      {
-        dci = _dc.CompactIndex(sa[i]) ;
-        if (i > 0 && 
-            (rank[dci] != rank[prevDci] || 
-             sa[i - 1] + k >= n || sa[i] + k >= n ||
-             rank[ _dc.CompactIndex(sa[i - 1] + k)] != rank[_dc.CompactIndex(sa[i] + k)]))
-        {
-          ++maxRank ;
-          count[maxRank] = 0 ;
-        }
-        nextBuffer[dci] = maxRank ; 
-        ++count[maxRank] ;
-        prevDci = dci ;
-      }
-      tmpSwap = rank ;
-      rank = nextBuffer ;
-      nextBuffer = tmpSwap ; 
-
-      if (maxRank >= _dcSize - 1)
-        break ;
-
-      for (i = 1 ; i <= maxRank ; ++i)
-        count[i] += count[i - 1] ;
-      //Utils::PrintLog("SA sort MM iteration done: %llu %llu", k, _dcSize) ;
-    }
-
-    free(nextBuffer) ;
-    free(count) ;
-    
-    //Utils::PrintLog("SA sort MM sort finishes") ;
-    _dcISA = rank ;
-    return sa ;
   }
 
-  // Sort the suffixes in the difference cover using Larsson-Sadakane algorithm
-  // @return: the suffix array of the difference cover
-  size_t *SortSuffixInDCWithLS(const FixedSizeElemArray &T, size_t n)
+  // Sort the suffixes, where their keys are for their first characters
+  void SortSuffixes(struct _suffixElem *a, size_t m, bool dcRankReady, 
+      int prefixWidth = 0, std::pair<size_t, size_t> *prefixCount = NULL) const
   {
-    size_t i, j, k ;
-    size_t *sa ;
-    size_t *rank ; // rank of a suffix consider the prefix of size k, allowing ties. Different from MM, LS stores the highest possible rank for a group. This allows efficient rank updates that can keep the other portion's rank unchanged in doubling
-    size_t *nextBuffer ; // buffer for next iteration (double expanded) information
-    size_t *L ; // length for single-ton runs (negative), and length for a h-group (k-group here)
-    size_t maxRank ; // distinct ranks
-    size_t sizeL ; // length of L, number of runs
-    int v = _dc.GetV() ;
-
-    sa = (size_t *)malloc(sizeof(size_t) * _dcSize) ;
-    rank = (size_t *)malloc(sizeof(size_t) * _dcSize) ;
-    nextBuffer = (size_t *)malloc(sizeof(size_t) * _dcSize) ;
-    L = (size_t *)malloc(sizeof(size_t) * _dcSize) ;
-
-    // Sort by their first v characters
-    Utils::PrintLog("Start to sort |dc|-prefix") ;
-    _dc.GetDiffCoverList(n, sa) ;
-    size_t *alphabetCounts = (size_t *)malloc(sizeof(size_t) * (_alphabetSize + 1)) ;
-    MultikeyQSort(T, n, sa, _dcSize, 0, _dcSize - 1, 0, /*dcStrategy=*/2, alphabetCounts) ;
-    free(alphabetCounts) ; 
-    Utils::PrintLog("Finish sorting |dc|-prefix") ;
-
-    // Initialization
-    size_t count = 0 ;
-    sizeL = 0 ;
-    for (i = 0 ; i <= _dcSize ; ++i)
+    size_t i, j ;
+    const size_t ahead = 16 ;
+    SortByKey(a, m) ;
+    if (prefixCount != NULL)
+      CountPrefix(a, m, prefixWidth, prefixCount) ;
+    for (i = 0 ; i < m ; i = j)
     {
-      if (i == _dcSize || (i > 0 && T.SubrangeCompare( sa[i - 1], sa[i - 1] + v - 1, T, sa[i], sa[i] + v - 1)))
-      {
-        if (count == 1) // previous element is a singleton
-        {
-          if (sizeL == 0 || (int64_t)L[sizeL - 1] > 0)
-          {
-            L[sizeL] = (size_t)(-1ll) ;
-            ++sizeL ;
-          }
-          else
-            L[sizeL - 1] = (size_t)((int64_t)L[sizeL - 1] - 1ll);
-        }
-        else
-        {
-          L[ sizeL ] = count ;
-          ++sizeL ;
-        }
-        count = 0 ;
-
-        if (i == _dcSize)
-          break ;
-      }
-      ++count ;
+      if (i + ahead + 1 < m && a[i + ahead].key == a[i + ahead + 1].key)
+        CACHE_PREFETCH(_W + (Pos(a[i + ahead]) + _keyChars) * _charBits / WORDBITS) ;
+      for (j = i + 1 ; j < m && a[j].key == a[i].key ; ++j)
+        ;
+      if (j - i > 1)
+        SortSharedPrefix(a + i, j - i, _keyChars, dcRankReady) ;
     }
-    
-    maxRank = 0 ;
-    size_t offset = 0 ;
-    for (i = 0 ; i < sizeL ; ++i)
-    {
-      int64_t liValue = (int64_t)L[i] ;
-      if (liValue < 0)
-      {
-        for (j = offset ; j < offset + (size_t)(-liValue) ; ++j)
-        {
-          size_t dcj = _dc.CompactIndex( sa[j] ) ; 
-          rank[dcj] = maxRank ;
-          ++maxRank ;
-        }
-        offset = j ;
-      }
-      else
-      {
-        maxRank += L[i] ;
-        for (j = offset ; j < offset + L[i] ; ++j)
-        {
-          size_t dcj = _dc.CompactIndex( sa[j] ) ; 
-          rank[dcj] = maxRank - 1 ;
-        }
-        offset = j ; 
-      }
-    }
-
-    /*if (maxRank == _dcSize)
-      {
-      free(nextBuffer) ;
-      free(L) ;
-      _dcISA = rank ;
-      return sa ;
-      }*/
-
-    // Sorting difference cover using Larsson-Sadakane algorithm 
-    size_t *tmpSwap ;
-    for (k = v ; k < n /*&& maxRank < _dcSize - 1*/ ; k <<= 1)
-    {
-      offset = 0 ;
-      for (i = 0 ; i < sizeL ; ++i)
-      {
-        int64_t liValue = (int64_t)L[i] ;
-        if (liValue < 0)
-        {
-          offset += (size_t)(-liValue) ;
-        }
-        else
-        {
-          MultikeyQSortForLSandDC(sa, rank, n, offset, offset + L[i] - 1,
-              k, nextBuffer) ;
-
-          offset += L[i] ;
-        }
-      }
-
-      // Copy the updated rank back from the buffer
-      offset = 0 ;
-      for (i = 0 ; i < sizeL ; ++i)
-      {
-        int64_t liValue = (int64_t)L[i] ;
-        if (liValue < 0)
-        {
-          offset += (size_t)(-liValue) ;
-        }
-        else
-        {
-          for (j = offset ; j < offset + L[i] ; ++j)
-          {
-            size_t dcj = _dc.CompactIndex(sa[j]) ;
-            rank[dcj] = nextBuffer[dcj] ;
-          }
-          offset += L[i] ;
-        }
-      }
-
-      // Update L to nextbuffer, and then swap the points
-      size_t newSizeL = 0 ;
-      offset = 0 ;
-      for (i = 0 ; i < sizeL ; ++i) 
-      {
-        int64_t liValue = (int64_t)L[i] ;
-        if (liValue < 0)
-        {
-          offset += (size_t)(-liValue) ;
-          if (newSizeL == 0 || (int64_t)nextBuffer[ newSizeL - 1] > 0)
-          {
-            nextBuffer[ newSizeL ] = (size_t)(liValue) ;
-            ++newSizeL ;
-          }
-          else // This happens when the last run in the previous 2k-group is singleton run
-          {
-            nextBuffer[ newSizeL - 1] = (size_t)((int64_t)nextBuffer[newSizeL-1] + liValue) ;
-          }
-        }
-        else
-        {
-          size_t count = 1 ;
-          for (j = offset + 1 ; j <= offset + liValue ; ++j)
-          {
-            if (j != offset + liValue 
-                && rank[ _dc.CompactIndex(sa[j]) ] == rank[ _dc.CompactIndex(sa[j - 1]) ])
-            {
-              ++count ;
-            }
-            else // entering a new 2k-group, or end of the current k-group 
-            {
-              if (count > 1)
-              {
-                nextBuffer[ newSizeL ] = count ;
-                ++newSizeL ;
-                count = 1 ;
-              }
-              else // singleton
-              {
-                if (newSizeL == 0 || (int64_t)nextBuffer[ newSizeL - 1] > 0)
-                {
-                  nextBuffer[ newSizeL ] = (size_t)(-1ll) ;
-                  ++newSizeL ;
-                }
-                else // This happens when the last run in the previous 2k-group is singleton run
-                {
-                  nextBuffer[ newSizeL - 1] = (size_t)((int64_t)nextBuffer[newSizeL-1] - 1ll) ;
-                }
-                //count = 1, not need to reset it again
-              }
-            }
-          }
-
-          offset += liValue ;
-        }
-      }
-
-      if (newSizeL == 1 && (int64_t)nextBuffer[0] == -(int64_t)_dcSize)
-        break ;
-
-      tmpSwap = nextBuffer ;
-      nextBuffer = L ;
-      L = tmpSwap ;
-      sizeL = newSizeL ;
-    } // for-loop of k
-
-    free(nextBuffer) ;
-    free(L) ;
-
-    _dcISA = rank ;
-    return sa ;
   }
+
+  // Put elements to their chunks from several threads. Each thread has its own object.
+  class ChunkFiller
+  {
+  private:
+    static const int _bufferSize = 32 ;
+    struct _suffixElem *_elems ;
+    std::vector< std::atomic<size_t> > &_filled ;
+    std::vector<struct _suffixElem> _buffer ;
+    std::vector<int> _buffered ;
+
+    void Flush(size_t chunk)
+    {
+      size_t s = _filled[chunk].fetch_add(_buffered[chunk], std::memory_order_relaxed) ;
+      memcpy(_elems + s, _buffer.data() + chunk * _bufferSize, sizeof(_buffer[0]) * _buffered[chunk]) ;
+      _buffered[chunk] = 0 ;
+    }
+  public:
+    // filled: the index in elems of the next element for each chunk
+    ChunkFiller(struct _suffixElem *elems, std::vector< std::atomic<size_t> > &filled):
+      _elems(elems), _filled(filled), _buffer(filled.size() * _bufferSize), _buffered(filled.size(), 0) {}
+
+    ~ChunkFiller()
+    {
+      for (size_t i = 0 ; i < _buffered.size() ; ++i)
+        Flush(i) ;
+    }
+
+    void Add(size_t chunk, WORD key, WORD info)
+    {
+      struct _suffixElem &e = _buffer[chunk * _bufferSize + _buffered[chunk]] ;
+      e.key = key ;
+      e.info = info ;
+      if (++_buffered[chunk] == _bufferSize)
+        Flush(chunk) ;
+    }
+  } ;
+
+  // The next set bit in B[i..n), n if there is no such bit
+  static size_t NextSetBit(const WORD *B, size_t i, size_t n)
+  {
+    if (i >= n)
+      return n ;
+    size_t k = i / WORDBITS ;
+    WORD w = B[k] >> (i % WORDBITS) << (i % WORDBITS) ;
+    while (w == 0)
+    {
+      ++k ;
+      if (k * WORDBITS >= n)
+        return n ;
+      w = B[k] ;
+    }
+    return MIN(k * WORDBITS + Utils::CountTrailingZeros(w), n) ;
+  }
+
+  static void AtomicBitSet(WORD *B, size_t i)
+  {
+    __atomic_fetch_or(B + i / WORDBITS, 1ull << (i % WORDBITS), __ATOMIC_RELAXED) ;
+  }
+
+  // Call f(s, e) for the groups [s, e) with more than one element, given the starts of the groups in B
+  template <class Func>
+  static void ForEachTieGroup(const WORD *B, size_t n, int threadCnt, Func f)
+  {
+    const size_t blockSize = 1<<14 ; // multiple of WORDBITS
+    std::atomic<size_t> nextBlock(0) ;
+    ParallelUtils::RunThreads(threadCnt, [&](int tid)
+    {
+      while (1)
+      {
+        size_t s = nextBlock.fetch_add(1) * blockSize ;
+        if (s >= n)
+          break ;
+        size_t e = MIN(s + blockSize, n) ;
+        size_t i = NextSetBit(B, s, e) ;
+        while (i < e)
+        {
+          size_t j = NextSetBit(B, i + 1, n) ;
+          if (j - i > 1)
+            f(tid, i, j) ;
+          i = j ;
+        }
+      }
+    }) ;
+  }
+
+  // Sort the suffixes in the difference cover: first by their first _v characters, and then with
+  // the prefix doubling method from Larsson and Sadakane.
+  // The suffixes are represented by their compact index. _v is the period, so
+  // the compact index of position i+k*_v is the compact index of i plus k*_m.
+  // batchSize: the number of suffixes that can be held as _suffixElem
+  template <class T>
+  void SortDifferenceCover(T *sa, T *rank, size_t batchSize, int threadCnt)
+  {
+    size_t i, j ;
+    const size_t dcSize = _dcSize ;
+    const int bucketBits = 16 ;
+    const int bucketShift = _keyBits - bucketBits ;
+    const size_t bucketCnt = 1ull<<bucketBits ;
+    const size_t periodCnt = DIV_CEIL(_n, _v) ;
+    const size_t periodBlock = MAX((size_t)1, (size_t)(1<<20) / _v) ;
+
+    // Chunks are from the first bits of the key
+    std::vector< std::vector<size_t> > threadCount(threadCnt) ;
+    std::atomic<size_t> nextBlock(0) ;
+    ParallelUtils::RunThreads(threadCnt, [&](int tid)
+    {
+      std::vector<size_t> &count = threadCount[tid] ;
+      count.assign(bucketCnt, 0) ;
+      size_t c ;
+      while ((c = nextBlock.fetch_add(periodBlock)) < periodCnt)
+        ForEachDcPos(c, MIN(c + periodBlock, periodCnt), [&](size_t p) { ++count[ReadKey(p) >> bucketShift] ; }) ;
+    }) ;
+
+    const size_t chunkSize = MAX((size_t)1, batchSize / (4 * threadCnt)) ;
+    std::vector<size_t> bucketToChunk(bucketCnt) ;
+    std::vector<size_t> chunkStart(1, 0) ; // the index in sa
+    std::vector<size_t> chunkFirstBucket(1, 0) ;
+    size_t sum = 0 ;
+    for (i = 0 ; i < bucketCnt ; ++i)
+    {
+      size_t count = 0 ;
+      for (j = 0 ; j < (size_t)threadCnt ; ++j)
+        count += threadCount[j][i] ;
+      if (sum > chunkStart.back() && sum + count - chunkStart.back() > chunkSize)
+      {
+        chunkStart.push_back(sum) ;
+        chunkFirstBucket.push_back(i) ;
+      }
+      bucketToChunk[i] = chunkStart.size() - 1 ;
+      sum += count ;
+    }
+    chunkStart.push_back(sum) ;
+    chunkFirstBucket.push_back(bucketCnt) ;
+    std::vector< std::vector<size_t> >().swap(threadCount) ;
+
+    // groupStart: whether a suffix is different from the previous one considering the current number of characters
+    std::vector<WORD> groupStart(Utils::BitsToWords(dcSize), 0) ;
+    struct _suffixElem *elems = NULL ;
+    size_t elemCapacity = 0 ;
+    size_t chunkCnt = chunkStart.size() - 1 ;
+    for (i = 0 ; i < chunkCnt ; i = j)
+    {
+      for (j = i + 1 ; j < chunkCnt && chunkStart[j + 1] - chunkStart[i] <= batchSize ; ++j)
+        ;
+      size_t batchStart = chunkStart[i] ;
+      size_t size = chunkStart[j] - batchStart ;
+      if (size > elemCapacity)
+      {
+        free(elems) ;
+        elems = MallocElems(size) ;
+        elemCapacity = size ;
+      }
+
+      std::vector< std::atomic<size_t> > filled(j - i) ;
+      for (size_t k = i ; k < j ; ++k)
+        filled[k - i] = chunkStart[k] - batchStart ;
+      nextBlock = 0 ;
+      ParallelUtils::RunThreads(threadCnt, [&](int tid)
+      {
+        ChunkFiller filler(elems, filled) ;
+        const size_t firstBucket = chunkFirstBucket[i] ;
+        const size_t batchBuckets = chunkFirstBucket[j] - firstBucket ;
+        size_t c ;
+        while ((c = nextBlock.fetch_add(periodBlock)) < periodCnt)
+          ForEachDcPos(c, MIN(c + periodBlock, periodCnt), [&](size_t p)
+          {
+            WORD key = ReadKey(p) ;
+            size_t bucket = key >> bucketShift ;
+            if (bucket - firstBucket < batchBuckets)
+              filler.Add(bucketToChunk[bucket] - i, key, p) ;
+          }) ;
+      }) ;
+
+      std::atomic<size_t> nextChunk(i) ;
+      ParallelUtils::RunThreads(threadCnt, [&](int tid)
+      {
+        size_t c ;
+        while ((c = nextChunk.fetch_add(1)) < j)
+        {
+          struct _suffixElem *a = elems + (chunkStart[c] - batchStart) ;
+          size_t m = chunkStart[c + 1] - chunkStart[c] ;
+          SortSuffixes(a, m, false) ;
+          for (size_t k = 0 ; k < m ; ++k)
+          {
+            sa[chunkStart[c] + k] = CompactIndex(Pos(a[k])) ;
+            if (!(a[k].info & SUFFIX_TIE_FLAG))
+              AtomicBitSet(groupStart.data(), chunkStart[c] + k) ;
+          }
+        }
+      }) ;
+    }
+    free(elems) ;
+
+    // The rank is the index of the last element in the group.
+    // So the rank of other groups does not change when a group is split.
+    const size_t rankBlock = 1<<16 ;
+    nextBlock = 0 ;
+    ParallelUtils::RunThreads(threadCnt, [&](int tid)
+    {
+      size_t s ;
+      while ((s = nextBlock.fetch_add(rankBlock)) < dcSize)
+      {
+        size_t e = MIN(s + rankBlock, dcSize) ;
+        for (size_t k = s ; k < e ; )
+        {
+          size_t groupEnd = NextSetBit(groupStart.data(), k + 1, dcSize) ;
+          size_t r = groupEnd - 1 ;
+          for ( ; k < groupEnd && k < e ; ++k)
+            rank[sa[k]] = r ;
+        }
+      }
+    }) ;
+
+    std::vector<WORD> newGroupStart(groupStart) ;
+    std::vector< std::vector<struct _suffixElem> > threadElems(threadCnt) ;
+    for (size_t shift = _m ; ; shift *= 2)
+    {
+      std::atomic<bool> hasTie(false) ;
+      // Sort each group. The ranks can only be updated after all the groups are sorted
+      ForEachTieGroup(groupStart.data(), dcSize, threadCnt, [&](int tid, size_t s, size_t e)
+      {
+        std::vector<struct _suffixElem> &a = threadElems[tid] ;
+        size_t k, m = e - s ;
+        a.resize(m) ;
+        for (k = 0 ; k < m ; ++k)
+        {
+          size_t x = sa[s + k] ;
+          a[k].info = x ;
+          a[k].key = x + shift < dcSize ? (WORD)rank[x + shift] + 1 : 0 ;
+        }
+        SortByKey(a.data(), m) ;
+        for (k = 0 ; k < m ; ++k)
+        {
+          sa[s + k] = a[k].info ;
+          if (k > 0)
+          {
+            if (a[k].key != a[k - 1].key)
+              AtomicBitSet(newGroupStart.data(), s + k) ;
+            else if (!hasTie)
+              hasTie = true ;
+          }
+        }
+      }) ;
+
+      ForEachTieGroup(groupStart.data(), dcSize, threadCnt, [&](int tid, size_t s, size_t e)
+      {
+        size_t r = e - 1 ;
+        for (size_t k = e ; k > s ; --k)
+        {
+          rank[sa[k - 1]] = r ;
+          if (Utils::BitRead(newGroupStart.data(), k - 1))
+            r = k - 2 ;
+        }
+      }) ;
+      if (!hasTie)
+        break ;
+      groupStart = newGroupStart ;
+    }
+  }
+
+  // Call f(p) for all the difference cover positions in the periods [s, e)
+  template <class Func>
+  void ForEachDcPos(size_t s, size_t e, Func f) const
+  {
+    for (size_t c = s ; c < e ; ++c)
+    {
+      for (size_t i = 0 ; i < _m ; ++i)
+      {
+        size_t p = c * _v + _dcs[i] ;
+        if (p >= _n)
+          return ;
+        f(p) ;
+      }
+    }
+  }
+
+  // Chunks ======================================================
+  template <class T>
+  void GenerateCuts(const T *dcSA, size_t chunkSize)
+  {
+    size_t i ;
+    size_t stride = DIV_CEIL(_dcSize, DIV_CEIL(_n, chunkSize)) ;
+    _cuts.assign(1, _n) ; // placeholder for the first chunk
+    for (i = stride ; i < _dcSize ; i += stride)
+      _cuts.push_back(CompactIndexToPos(dcSA[i])) ;
+    _chunkCnt = _cuts.size() ;
+  }
+
+  void InitCutTables()
+  {
+    size_t i, j ;
+    _cutKeys.assign(_chunkCnt, 0) ;
+    for (i = 1 ; i < _chunkCnt ; ++i)
+      _cutKeys[i] = ReadKey(_cuts[i]) ;
+    size_t tableSize = 1ull<<_cutTableBits ;
+    _cutTable.assign(tableSize + 1, _chunkCnt - 1) ;
+    j = 0 ;
+    for (i = 0 ; i < tableSize ; ++i)
+    {
+      while (j + 1 < _chunkCnt && _cutKeys[j + 1] < ((WORD)i << (_keyBits - _cutTableBits)))
+        ++j ;
+      _cutTable[i] = j ;
+    }
+  }
+
+  // @return: the chunk of the suffix at position p
+  size_t FindChunk(size_t p, WORD key) const
+  {
+    size_t x = key >> (_keyBits - _cutTableBits) ;
+    size_t lo = _cutTable[x] ; // the lower bound is no larger than the suffix
+    size_t hi = _cutTable[x + 1] ;
+    if (lo == hi)
+      return lo ;
+    lo = (std::lower_bound(_cutKeys.begin() + lo + 1, _cutKeys.begin() + hi + 1, key) - _cutKeys.begin()) - 1 ;
+    if (lo == hi || _cutKeys[lo + 1] != key)
+      return lo ;
+
+    // Need more characters to compare with the cuts of the same key
+    hi = (std::upper_bound(_cutKeys.begin() + lo + 1, _cutKeys.begin() + hi + 1, key) - _cutKeys.begin()) - 1 ;
+    while (lo < hi)
+    {
+      size_t mid = (lo + hi + 1) / 2 ;
+      if (p != _cuts[mid] && LessSuffix(p, _cuts[mid], 0))
+        hi = mid - 1 ;
+      else
+        lo = mid ;
+    }
+    return lo ;
+  }
+
+  // Run f(tid, s, e) on the segments [s,e) of the text
+  template <class Func>
+  void ForEachTextSegment(int threadCnt, Func f) const
+  {
+    const size_t segmentSize = MAX((size_t)1<<18, DIV_CEIL(_n, 64 * (size_t)threadCnt)) ;
+    std::atomic<size_t> next(0) ;
+    ParallelUtils::RunThreads(threadCnt, [&](int tid)
+    {
+      size_t s ;
+      while ((s = next.fetch_add(segmentSize)) < _n)
+        f(tid, s, MIN(s + segmentSize, _n)) ;
+    }) ;
+  }
+
+  void SetText(const FixedSizeElemArray &T, size_t n)
+  {
+    _W = T.GetData() ;
+    _n = n ;
+    _charBits = T.GetElemLength() ;
+    _keyChars = WORDBITS / _charBits ;
+    _keyBits = _keyChars * _charBits ;
+    _charMask = MASK(_charBits) ;
+  }
+
 public:
-  SuffixArrayGenerator() 
+  SuffixArrayGenerator()
   {
-    _b = 1<<24 ;  // 2^24, 16MB block size by default 
-    _n = _space = 0 ;
-    _cuts = NULL ;
-    _dcISA = NULL ;
+    _W = NULL ;
+    _n = 0 ;
+    _chunkCnt = 0 ;
+    _dcSize = 0 ;
+    _dcRank32 = NULL ;
+    _dcRank64 = NULL ;
   }
 
-  ~SuffixArrayGenerator() 
+  ~SuffixArrayGenerator()
   {
     Free() ;
   }
 
-  void Free() 
+  void Free()
   {
-    _space = 0 ;
-  
-    if (_cuts != NULL)
+    free(_dcRank32) ;
+    free(_dcRank64) ;
+    _dcRank32 = NULL ;
+    _dcRank64 = NULL ;
+    _cuts.clear() ;
+    _cutKeys.clear() ;
+    _chunkStart.clear() ;
+    _chunkCnt = 0 ;
+  }
+
+  template <class IntType>
+  static IntType *MallocDcArray(size_t size)
+  {
+    IntType *ret = (IntType *)Utils::MallocHuge(sizeof(IntType) * MAX(size, (size_t)1)) ;
+    if (ret == NULL)
     {
-      free(_cuts) ;
-      _cuts = NULL ;
-      if (_cutLCP != NULL)
-      {
-        size_t i ;
-        for (i = 0 ; i < _cutCnt ; ++i)
-          free(_cutLCP[i]) ;
-        free(_cutLCP) ;
-        _cutLCP = NULL ;
-      }
+      Utils::PrintLog("ERROR: failed to allocate the memory for %lu difference cover points. Please try a larger --dcv.", size) ;
+      exit(EXIT_FAILURE) ;
     }
-    if (_dcISA != NULL)
+    return ret ;
+  }
+
+  static struct _suffixElem *MallocElems(size_t size)
+  {
+    struct _suffixElem *ret = (struct _suffixElem *)Utils::MallocHuge(sizeof(struct _suffixElem) * MAX(size, (size_t)1)) ;
+    if (ret == NULL)
     {
-      free(_dcISA) ;
-      _dcISA = NULL ;
+      Utils::PrintLog("ERROR: failed to allocate the memory for sorting %lu suffixes. Please try a smaller --bmax.", size) ;
+      exit(EXIT_FAILURE) ;
     }
+    return ret ;
   }
 
-  size_t GetSpace()
+  // The memory for the ranks of the difference cover in the unit of bytes
+  static size_t EstimateDcRankSpace(size_t n, int dcv)
   {
-    return _space + sizeof(*this) ;
+    size_t size = DIV_CEIL(n, dcv) * DifferenceCover::EstimateCoverSize(dcv) ;
+    return size * (size <= UINT32_MAX ? sizeof(uint32_t) : sizeof(uint64_t)) ;
   }
 
-  // Initialize the generator to obtain the _cuts
-  // _dcv: difference cover period
-  // @return: the number of _cuts
-  size_t Init(const FixedSizeElemArray &T, size_t n, size_t b, int dcv, int alphabetSize)
+  // Sort the difference cover and find the chunks.
+  // T has to be available when using this object.
+  // chunkSize: the expected chunk size
+  // batchSize: the number of suffixes that can be sorted together
+  // @return: the number of chunks
+  size_t Init(const FixedSizeElemArray &T, size_t n, size_t chunkSize, int dcv, size_t batchSize, int threadCnt)
   {
-    this->_n = n ;
-    if (b > 0)
-      this->_b = b ;
-    this->_alphabetSize = alphabetSize ;
-    _dc.Init(dcv) ;
-    _dcSize = _dc.GetSize(n) ;
-		Utils::PrintLog("Start to sort %lu difference cover points.", _dcSize) ;
-    size_t *dcSA = SortSuffixInDCWithLS(T, n) ; 
-    /*for (size_t i = 0 ; i < _dcSize ; ++i)
-      printf("dcSA[%lu]=%lu\n", i, dcSA[i]) ;
-    for (size_t i = 0 ; i < _dcSize ; ++i)
-      printf("dcISA[%lu]=%lu\n", i, _dcISA[i]) ;*/
-    GenerateCuts(dcSA) ; 
-		Utils::PrintLog("Start to calculate LCP for %lu cuts.", _cutCnt) ;
-    ComputeCutLCP(T, n, dcv) ;
-    free(dcSA) ;
-		Utils::PrintLog("Finish initializing suffix array generator.") ;
-    return _cutCnt ;
-  }
-
-  size_t GetChunkCount()
-  {
-    return _cutCnt ;
-  }
-
-  // Estimate how many chunks would be given b and dcv
-  // b: user-specific rough block size
-  static size_t EstimateChunkCount(size_t n, size_t b, int dcv)
-  {
-    size_t blockCnt = DIV_CEIL(n, b) ;
-    size_t eDcSize = DifferenceCover::EstimateCoverSize(dcv) * DIV_CEIL(n, dcv) ;
-    size_t stride = DIV_CEIL(eDcSize, blockCnt) ;
-    return DIV_CEIL(eDcSize, stride) ;
-  }
-
-  // Generate the from-th chunk to to-th chunk for T[s..e], both are inclusive
-  // Each chunk is left close, right open for the cut.
-  // The procedure utilized _cutLCP to expediate the search.
-  void  GetChunksPositions(const FixedSizeElemArray &T, size_t n, size_t from, size_t to, size_t s, size_t e, std::vector< std::vector<size_t> > &pos)
-  {
-    size_t i, j ;
-    if (to >= _cutCnt)
-      to = _cutCnt - 1 ;
-    if (e >= n)
-      e = n - 1 ;
-    std::vector< std::vector<size_t> >().swap(pos) ;
-    for (j = from ; j <= to ; ++j)
-      pos.push_back( std::vector<size_t>() ) ;
-    
-    size_t *rightmosti = (size_t *)calloc(to - from + 2, sizeof(size_t)) ;
-    size_t *rightmostj = (size_t *)calloc(to - from + 2, sizeof(size_t)) ;
-    for (i = s ; i <= e ; ++i)
-    {
-      if ((from == 0 || CompareCutUsingCutLCP(T, n, i, from, rightmosti[from - from], rightmostj[from - from]) >= 0)
-          && (to == _cutCnt - 1 
-              || CompareCutUsingCutLCP(T, n, i, to + 1, rightmosti[to + 1 - from], rightmostj[to + 1 - from]) < 0))
-      {
-        for (j = from + 1 ; j <= to ; ++j)
-        {
-          if (CompareCutUsingCutLCP(T, n, i, j, rightmosti[j-from], rightmostj[j-from]) < 0)
-            break ;
-        }
-        pos[(j-1) - from].push_back(i) ;
-      }
-    }
-    free(rightmosti) ;
-    free(rightmostj) ;
-  }
-
-  void SortSuffixByPos(const FixedSizeElemArray &T, size_t n, size_t *pos, size_t m, size_t *sa)
-  {
-    if (m == 0)
-      return ;
     size_t i ;
-    if (sa != pos)
-      for (i = 0 ; i < m ; ++i)
-        sa[i] = pos[i] ;
-    size_t *alphabetCounts = (size_t *)malloc(sizeof(size_t) * (_alphabetSize + 1)) ;
-    MultikeyQSort(T, n, sa, m, 0, m - 1, 0, /*dcStrategy=*/1, alphabetCounts) ;
-    free(alphabetCounts) ;
-  }
+    Free() ;
+    SetText(T, n) ;
+    _dc.Free() ;
+    _dc = DifferenceCover() ; // It could hold a part of a damaged checkpoint
+    _dc.Init(dcv) ;
+    InitDifferenceCoverTables() ;
+    _dcSize = _dc.GetSize(n) ;
 
-  // TODO: Functions relating to use disk to hold chunks
-  // Output each chunk to prefix_{xxx}.chunk file
-  void OutputChunksToFiles(char *prefix)
-  {
-    int i ;
-    char filename[1024] ;
-    FILE **fps ;
-    fps = (FILE **)malloc(sizeof(FILE*) * _cutCnt) ;
-    for (i = 0 ; i < (int)_cutCnt ; ++i)
+    Utils::PrintLog("Start to sort %lu difference cover points.", _dcSize) ;
+    if (_dcSize <= UINT32_MAX)
     {
-      sprintf(filename, "%s_%d.chunk", prefix, i) ;
-      fps[i] = fopen(filename, "w") ;
+      uint32_t *sa = MallocDcArray<uint32_t>(_dcSize) ;
+      uint32_t *rank = MallocDcArray<uint32_t>(_dcSize) ;
+      SortDifferenceCover(sa, rank, batchSize, threadCnt) ;
+      GenerateCuts(sa, chunkSize) ;
+      free(sa) ;
+      _dcRank32 = rank ;
     }
-
-    for (i = 0 ; i < (int)_cutCnt ; ++i)
-      fclose(fps[i]) ;
-    free(fps) ;
-  }
-
-  // TODO: Read in the i-th chunk file  
-  void ReadChunkFile(char *prefix, int i, std::vector<size_t> &pos)
-  {
-    char filename[1024] ;
-    sprintf(filename, "%s_%d.chunk", prefix, i) ;
-    FILE *fp = fopen(filename, "r") ;
-    
-    fclose(fp) ;
-  }
-
-  // TODO: Remove all the temporary chunk files
-  void CleanChunkFiles(char *prefix)
-  {
-    char filename[1024] ;
-    for (int i = 0 ; i < (int)_cutCnt ; ++i)
+    else
     {
-      sprintf(filename, "%s_%d.chunk", prefix, i) ;
+      uint64_t *sa = MallocDcArray<uint64_t>(_dcSize) ;
+      uint64_t *rank = MallocDcArray<uint64_t>(_dcSize) ;
+      SortDifferenceCover(sa, rank, batchSize, threadCnt) ;
+      GenerateCuts(sa, chunkSize) ;
+      free(sa) ;
+      _dcRank64 = rank ;
     }
+    InitCutTables() ;
+
+    // Find the size of the chunks
+    Utils::PrintLog("Start to calculate the size of %lu chunks.", _chunkCnt) ;
+    std::vector< std::vector<size_t> > threadChunkSize(threadCnt) ;
+    for (i = 0 ; i < (size_t)threadCnt ; ++i)
+      threadChunkSize[i].assign(_chunkCnt, 0) ;
+    ForEachTextSegment(threadCnt, [&](int tid, size_t s, size_t e)
+    {
+      size_t *size = threadChunkSize[tid].data() ;
+      ScanKeys(s, e, [&](size_t p, WORD key, WORD prev) { ++size[FindChunk(p, key)] ; }) ;
+    }) ;
+
+    _chunkStart.assign(_chunkCnt + 1, 0) ;
+    for (i = 0 ; i < _chunkCnt ; ++i)
+    {
+      _chunkStart[i + 1] = _chunkStart[i] ;
+      for (int j = 0 ; j < threadCnt ; ++j)
+        _chunkStart[i + 1] += threadChunkSize[j][i] ;
+    }
+    Utils::PrintLog("Finish initializing suffix array generator.") ;
+    return _chunkCnt ;
+  }
+
+  size_t GetChunkCount() const
+  {
+    return _chunkCnt ;
+  }
+
+  // The index of the first suffix of the chunk in the suffix array
+  size_t GetChunkStart(size_t i) const
+  {
+    return _chunkStart[i] ;
+  }
+
+  static size_t GetPos(const struct _suffixElem &e)
+  {
+    return Pos(e) ;
+  }
+
+  static int GetPrecedingChar(const struct _suffixElem &e)
+  {
+    return (e.info >> SUFFIX_POS_BITS) & 255 ;
+  }
+
+  static bool IsSelected(const struct _suffixElem &e)
+  {
+    return e.info & SUFFIX_SELECTED_FLAG ;
+  }
+
+  // Extract the suffixes in chunks [from, to). They will be put in elems by chunks, without other order.
+  // selected: the positions to mark, in increasing order
+  void ExtractChunks(size_t from, size_t to, const std::vector<size_t> &selected, int threadCnt,
+      struct _suffixElem *elems) const
+  {
+    std::vector< std::atomic<size_t> > filled(to - from) ;
+    for (size_t i = from ; i < to ; ++i)
+      filled[i - from] = _chunkStart[i] - _chunkStart[from] ;
+    // The suffixes with key out of this range are not in these chunks
+    const WORD minKey = from == 0 ? 0 : _cutKeys[from] ;
+    const WORD keyRange = (to == _chunkCnt ? MASK_ARRAY[_keyBits] : _cutKeys[to]) - minKey ;
+
+    const size_t segmentSize = MAX((size_t)1<<18, DIV_CEIL(_n, 16 * (size_t)threadCnt)) ;
+    std::atomic<size_t> next(0) ;
+    ParallelUtils::RunThreads(threadCnt, [&](int tid)
+    {
+      ChunkFiller filler(elems, filled) ;
+      size_t s ;
+      while ((s = next.fetch_add(segmentSize)) < _n)
+      {
+        std::vector<size_t>::const_iterator nextSelected = std::lower_bound(selected.begin(), selected.end(), s) ;
+        size_t nextSelectedPos = nextSelected == selected.end() ? _n : *nextSelected ;
+        ScanKeys(s, MIN(s + segmentSize, _n), [&](size_t p, WORD key, WORD prev)
+        {
+          WORD flag = 0 ;
+          if (p == nextSelectedPos)
+          {
+            flag = SUFFIX_SELECTED_FLAG ;
+            ++nextSelected ;
+            nextSelectedPos = nextSelected == selected.end() ? _n : *nextSelected ;
+          }
+          if (key - minKey > keyRange)
+            return ;
+          size_t chunk = FindChunk(p, key) - from ; // It also handles the chunk before from
+          if (chunk < to - from)
+            filler.Add(chunk, key, p | (prev << SUFFIX_POS_BITS) | flag) ;
+        }) ;
+      }
+    }) ;
+  }
+
+  // Sort the suffixes from ExtractChunks. It can be the elements in one chunk.
+  // prefixCount: if not NULL, the number of suffixes starting with each prefix of prefixWidth
+  //   characters is added to the second value. The first character is in the highest bits of the
+  //   index, and a suffix with less characters is padded with 0. 
+  void SortChunk(struct _suffixElem *elems, size_t m, int prefixWidth = 0, std::pair<size_t, size_t> *prefixCount = NULL) const
+  {
+    SortSuffixes(elems, m, true, prefixWidth, prefixCount) ;
   }
 
   // Use the Theorem 2 from "Fast Lightweight Suffix Array Construction and Checking"
   // The simpler implementation requiring creating ISA, so it is memory intensive
-  bool ValidateSA(const FixedSizeElemArray &T, size_t n, size_t *sa)
+  static bool ValidateSA(const FixedSizeElemArray &T, size_t n, const size_t *sa)
   {
     size_t i ;
-    size_t *isa = (size_t *)malloc(sizeof(size_t) * n) ;
+    std::vector<size_t> isa(n, n) ;
     for (i = 0 ; i < n ; ++i)
     {
-      if (sa[i] >= n)
+      if (sa[i] >= n || isa[sa[i]] != n)
         return false ;
-      if (i > 0)
-      {
-        if (sa[i - 1] == sa[i])
-          return false ;
-        if (T.Read(sa[i - 1]) > T.Read(sa[i]))
-          return false ;
-      }
+      isa[sa[i]] = i ;
     }
-    for (i = 0 ; i < n ; ++i)
-      isa[sa[i]] = i ;   
-    
     for (i = 1 ; i < n ; ++i)
     {
-      if (T.Read(sa[i - 1]) == T.Read(sa[i]))
-      {
-        if (sa[i-1] + 1 < n && sa[i] + 1 < n)
-        {
-          if (isa[ sa[i - 1] + 1] > isa[ sa[i] + 1])
-            return false ;
-        }
-        else if (sa[i] + 1 == n) // only the previous can be followed by the end of the string 
-          return false ;
-      }
+      size_t a = sa[i - 1] ;
+      size_t b = sa[i] ;
+      if (T.Read(a) > T.Read(b))
+        return false ;
+      if (T.Read(a) == T.Read(b)
+          && (b + 1 == n || (a + 1 < n && isa[a + 1] > isa[b + 1])))
+        return false ;
     }
-
-    free(isa) ;
     return true ;
   }
 
   void Save(FILE *fp)
   {
-    SAVE_VAR(fp, _n) ;
-    SAVE_VAR(fp, _space) ;
-    SAVE_VAR(fp, _alphabetSize) ;
-
-    // The variables relate to the difference cover and its ISAs
     _dc.Save(fp) ;
     SAVE_VAR(fp, _dcSize) ;
-    SAVE_ARR(fp, _dcISA, _dcSize) ;
-
-    // The variables relate to generate the boundaries/_cuts 
-    SAVE_VAR(fp, _b) ;
-    SAVE_VAR(fp, _cutCnt) ;
-    SAVE_ARR(fp, _cuts, _cutCnt + 1) ; // The index on T  
-    
-    size_t i ;
-    for (i = 0 ; i < _cutCnt ; ++i)
-    {
-      size_t jopenend = _n - _cuts[i] ;
-      if (jopenend > (size_t)_dc.GetV() )
-        jopenend = _dc.GetV() ;
-      SAVE_ARR(fp, _cutLCP[i], jopenend) ;
-    }
+    if (_dcRank32 != NULL)
+      SAVE_ARR(fp, _dcRank32, _dcSize) ;
+    else
+      SAVE_ARR(fp, _dcRank64, _dcSize) ;
+    SAVE_VAR(fp, _chunkCnt) ;
+    SAVE_ARR(fp, _cuts.data(), _chunkCnt) ;
+    SAVE_ARR(fp, _chunkStart.data(), _chunkCnt + 1) ;
   }
 
-  void Load(FILE *fp)
+  // T should be the same as in the Init before the Save.
+  // @return: whether the file is complete
+  bool Load(FILE *fp, const FixedSizeElemArray &T, size_t n)
   {
     Free() ;
-
-    LOAD_VAR(fp, _n) ;
-    LOAD_VAR(fp, _space) ;
-    LOAD_VAR(fp, _alphabetSize) ;
-
-    // The variables relate to the difference cover and its ISAs
+    SetText(T, n) ;
     _dc.Load(fp) ;
+    InitDifferenceCoverTables() ;
     LOAD_VAR(fp, _dcSize) ;
-    _dcISA = (size_t *)malloc(sizeof(*_dcISA) * _dcSize) ;
-    LOAD_ARR(fp, _dcISA, _dcSize) ;
-
-    // The variables relate to generate the boundaries/_cuts 
-    LOAD_VAR(fp, _b) ;
-    LOAD_VAR(fp, _cutCnt) ;
-
-    _cuts = (size_t *)malloc(sizeof(size_t) * (_cutCnt + 1)) ;
-    LOAD_ARR(fp, _cuts, _cutCnt + 1) ; // The index on T  
-    
-    size_t i ;
-    _cutLCP = (size_t **)malloc(sizeof(*_cutLCP) * _cutCnt) ;
-    for (i = 0 ; i < _cutCnt ; ++i)
+    if (_dcSize <= UINT32_MAX)
     {
-      size_t jopenend = _n - _cuts[i] ;
-      if (jopenend > (size_t)_dc.GetV() )
-        jopenend = _dc.GetV() ;
-      _cutLCP[i] = (size_t *)malloc(sizeof(_cutLCP[i][0]) * jopenend) ;
-      LOAD_ARR(fp, _cutLCP[i], jopenend) ;
+      _dcRank32 = MallocDcArray<uint32_t>(_dcSize) ;
+      LOAD_ARR(fp, _dcRank32, _dcSize) ;
     }
+    else
+    {
+      _dcRank64 = MallocDcArray<uint64_t>(_dcSize) ;
+      LOAD_ARR(fp, _dcRank64, _dcSize) ;
+    }
+    LOAD_VAR(fp, _chunkCnt) ;
+    _cuts.resize(_chunkCnt) ;
+    LOAD_ARR(fp, _cuts.data(), _chunkCnt) ;
+    _chunkStart.resize(_chunkCnt + 1) ;
+    if (LOAD_ARR(fp, _chunkStart.data(), _chunkCnt + 1) != _chunkCnt + 1)
+      return false ;
+    InitCutTables() ;
+    return true ;
   }
 } ;
 }

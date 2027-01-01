@@ -246,6 +246,11 @@ public:
     }
   }
   
+  void Prefetch(size_t i) const
+  {
+    CACHE_PREFETCH(_R + (i >> (WORDBITS_WIDTH + 3)) * 2) ;
+  }
+
   // read the si-th subblock in block bi
   int DecodeSubR(size_t bi, size_t si) const
   {
@@ -319,7 +324,7 @@ public:
     size_t blockCnt = DIV_CEIL(_wordCnt, b) ;
     if (_R != NULL)
       free(_R) ;
-    _R = (uint64_t *)malloc(sizeof(uint64_t) * blockCnt * 2) ;
+    _R = (uint64_t *)Utils::MallocHuge(sizeof(uint64_t) * blockCnt * 2) ;
     fread(_R, sizeof(_R[0]), blockCnt * 2, fp) ; 
   }
 } ;

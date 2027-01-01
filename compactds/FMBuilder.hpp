@@ -3,12 +3,16 @@
 
 // Build BWT and other auxiliary datas from text T using blockwise suffix array sorting
 
-#include <utility>
+#include <atomic>
+#include <functional>
 #include <map>
-
-#include <pthread.h> 
+#include <string>
+#include <utility>
+#include <vector>
 
 #include "Utils.hpp"
+#include "FixedSizeElemArray.hpp"
+#include "ParallelUtils.hpp"
 #include "SuffixArrayGenerator.hpp"
 
 namespace compactds {
@@ -16,14 +20,20 @@ struct _FMBuilderParam
 {
   size_t n ;
 
-  size_t saBlockSize ;
+  size_t saBlockSize ; // the number of suffixes to sort at the same time for each thread
   int saDcv ;  
   size_t threadCnt ;
   
   int sampleRate ;
   int sampleStrategy ; // on SA, on T or on the ends of BWT runs.
   size_t sampleSize ;
-  size_t *sampledSA ;
+  FixedSizeElemArray sampledSA ;
+  size_t sampledSAMax ; // the maximum value in sampledSA
+
+  // If set, sampledSA stores convertSA(SA[i]) instead of SA[i], e.g. the sequence ID, which needs less memory. 
+  //   It will be called from different threads. The converted value should not exceed convertSAMax.
+  std::function<size_t(size_t)> convertSA ;
+  size_t convertSAMax ;
 
   int precomputeWidth ;
   size_t precomputeSize ;
@@ -52,19 +62,26 @@ struct _FMBuilderParam
   bool hasCheckpointFile ; // Use checkpoint file, will resume the progress if the checkpoint exists 
   // The prefix for the checkpoint file
   //    .1: progress file. 1: difference cover finished; n+1: n-th chunk is finished
-  //    .2: difference cover SAs
+  //    .2: difference cover and chunks
   //    .3: filled BWT. Since BWT is stored consecutively, we will update the remaining checkpoint files every 10% of chunks are processed.
-  //        followed by firstISA, sampledSA, precomputedRange, selectedISA, endMarkerSA, lastSA, accuChunkSizeForSort
+  //        followed by the other filled information. 
+  //    Both .2 and .3 start with a tag for the input and the parameters, so the files from another run will not be used.
   std::string checkpointFilePrefix ; 
+  uint64_t checkpointTag ; // Any information that affects convertSA
 
   _FMBuilderParam()
   {
+    n = 0 ;
     sampleStrategy = 0 ;
     saBlockSize = 1<<24 ;
     saDcv = 4096 ;
     sampleRate = 1<<5 ;
+    sampleSize = 0 ;
+    sampledSAMax = 0 ;
+    convertSAMax = 0 ;
     threadCnt = 1 ; // the number of threads for sorting. 
     precomputeWidth = 10 ;
+    precomputeSize = 0 ;
     adjustedSA0 = 0 ;
 
     printLog = true ;
@@ -77,9 +94,9 @@ struct _FMBuilderParam
     endMarkerSA = NULL ;
 
     hasCheckpointFile = false ;
+    checkpointTag = 0 ;
 
     // The memory for these arrays shall handled explicitly outside.
-    sampledSA = NULL ;
     precomputedRange = NULL ;
     semiLcpGreater = NULL ;
     semiLcpEqual = NULL ;
@@ -91,8 +108,7 @@ struct _FMBuilderParam
   // Use this only when generating BWT string.
   void Free() 
   {
-    if (sampledSA != NULL)
-      free(sampledSA) ;
+    sampledSA.Free() ;
     if (precomputedRange != NULL)
       free(precomputedRange) ;
     if (semiLcpGreater != NULL)
@@ -104,217 +120,284 @@ struct _FMBuilderParam
   }
 } ;
 
-struct _FMBuilderChunkThreadArg
-{
-  int tid ;
-  int threadCnt ;
-  
-  FixedSizeElemArray *T ;
-  size_t n ;
-  
-  SuffixArrayGenerator *saGenerator ;
-  size_t from, to ;
-  std::vector< std::vector<size_t> > pos ;
-} ;
-
-struct _FMBuilderSASortThreadArg 
-{
-  int tid ;
-  int threadCnt ;
-
-  FixedSizeElemArray *T ;
-  size_t n ;
-
-  SuffixArrayGenerator *saGenerator ;
-  size_t *sa ;
-  size_t saSize ;
-  
-  size_t accuChunkSize ;
-} ;
-
-struct _FMBuilderPostprocessThreadArg
-{
-  int tid ;
-  int threadCnt ;
-
-  FixedSizeElemArray *T ;
-  FixedSizeElemArray *BWT ;
-  size_t n ;
-
-  size_t *saChunk ;
-  size_t saSize ;
-  size_t prevChunkLastSA ;
-  size_t *pFirstISA ;
-
-  size_t accuChunkSize ; // The start for this chunk
-
-  int skippedBWT ; // The number of BWT entries that skipped becuase they overlap with the WORD from the previous chun/k
-
-  WORD firstPrecomputeW ; // The first precompute w range might be the same as the last w in the previous chunk in parallel, so we store them here, and merge after the parallel execution 
-  size_t firstPrecomputeWLen ; 
-
-  struct _FMBuilderParam *builderParam ;
-} ;
-
 class FMBuilder
 {
 private:
+  // What need to be collected from the chunks other than the arrays
+  struct _chunkResult
+  {
+    size_t firstSA, lastSA ;
+    size_t sampledSAMax ;
+    std::vector< std::pair<size_t, size_t> > selectedISA ;
+  } ;
+
   // Return the LCP up until the specified value bewteen T[i,...], T[j,...]
   static size_t ComputeSemiLcp(const FixedSizeElemArray &T, size_t n, size_t i, size_t j, size_t maxLCP)
   {
     size_t k ;
-    if (i >= n || j >= n || i < 0 || j < 0)
-      return 0 ;
-    else
+    for (k = 0 ; k < maxLCP && i + k < n && j + k < n ; ++k)
     {
-      for (k = 0 ; k < maxLCP && i + k < n && j + k < n ; ++k)
-      {
-        if (T.Read(i + k) != T.Read(j + k))
-          break ;
-      }
-      return k ;
+      if (T.Read(i + k) != T.Read(j + k))
+        break ;
     }
+    return k ;
   }
 
-  static void *PosInChunk_Thread(void *arg)
-  {
-    struct _FMBuilderChunkThreadArg *pArg = (_FMBuilderChunkThreadArg *)arg ;
-    size_t segLen = DIV_CEIL(pArg->n, pArg->threadCnt) ;
-    size_t s = segLen * pArg->tid ;
-    size_t e = s + segLen - 1 ;
-    pArg->saGenerator->GetChunksPositions(*(pArg->T), pArg->n, 
-        pArg->from, pArg->to, s, e, pArg->pos) ;
-    pthread_exit(NULL) ;
-  }
-  
   // Compare the semiLCP between T[sai...], and T[saj,...], write the result to semiLcp[biti]
-  static void SetSemiLcpBit(const FixedSizeElemArray &T, size_t n, size_t sai, size_t saj, size_t biti, size_t maxLcp, WORD *semiLcpGreater, WORD *semiLcpEqual)
+  static void SetSemiLcpBit(const FixedSizeElemArray &T, size_t n, size_t sai, size_t saj, size_t biti, struct _FMBuilderParam &param)
   {
-    size_t l = 0 ;
-    l = ComputeSemiLcp(T, n, sai, saj, maxLcp + 1) ;
-    if (l > maxLcp)
-      Utils::BitSet(semiLcpGreater, biti) ;
-    else if (l == maxLcp)
-      Utils::BitSet(semiLcpEqual, biti) ;
+    size_t l = ComputeSemiLcp(T, n, sai, saj, param.maxLcp + 1) ;
+    WORD *B = NULL ;
+    if (l > param.maxLcp)
+      B = param.semiLcpGreater ;
+    else if (l == param.maxLcp)
+      B = param.semiLcpEqual ;
+    if (B != NULL)
+      __atomic_fetch_or(B + biti / WORDBITS, 1ull << (biti % WORDBITS), __ATOMIC_RELAXED) ;
   }
 
-  static void *SortSA_Thread(void *arg)
+  // Fill the BWT and other components from a sorted chunk
+  // start: the index of the first element in the suffix array
+  static void ProcessSortedChunk(const FixedSizeElemArray &T, size_t n, const struct _suffixElem *elems, size_t size,
+      size_t start, FixedSizeElemArray &BWT, size_t &firstISA, struct _FMBuilderParam &param, struct _chunkResult &result)
   {
-    struct _FMBuilderSASortThreadArg *pArg = (struct _FMBuilderSASortThreadArg *)arg ;
-    pArg->saGenerator->SortSuffixByPos(*(pArg->T),pArg->n, 
-        pArg->sa, pArg->saSize, pArg->sa ) ;
-    //printf("TEST %d\n",  saSortThreadArgs[0][0].sa[0]) ;
-    pthread_exit(NULL) ;
-  }
-
-	// This is the thread handling filling BWT and other components
-	// Some of the other componenets wil be filled after the parallel excution
-	static void *Postprocess_Thread(void *arg)
-  {
-    struct _FMBuilderPostprocessThreadArg *pArg = ( struct _FMBuilderPostprocessThreadArg *)arg ;
-    int tid = pArg->tid ;
-
     size_t i ;
-    size_t size = pArg->saSize ;
-    size_t *saChunk = pArg->saChunk ;
-    struct _FMBuilderParam &param = *(pArg->builderParam) ;
-    const FixedSizeElemArray &T = *(pArg->T) ;
-    FixedSizeElemArray &BWT = *(pArg->BWT) ;
-    size_t n = pArg->n ;
+    const size_t sampleRate = param.sampleRate ;
+    size_t nextSample = DIV_CEIL(start, sampleRate) * sampleRate ;
+    PackedRangeWriter bwtWriter(BWT.GetData(), BWT.GetElemLength(), start) ;
+    PackedRangeWriter sampleWriter(param.sampledSA.GetData(), param.sampledSA.GetElemLength(), nextSample / sampleRate) ;
 
-    // Fill FM string
-    //printf("%d %d %d %d\n", size, j, saSortThreadArgs[prevPosTag][j].pos->at(1),
-    //    saChunk[0]) ;
-    size_t bwtFilled = pArg->accuChunkSize ;
-    int skipLength = 0 ; // skip this amount of BWT as they may write to a word 
-    if (tid > 0 && BWT.GetElemOffsetInWord(bwtFilled) > 0)
+    result.sampledSAMax = 0 ;
+    result.selectedISA.clear() ;
+    if (size == 0)
+      return ;
+    result.firstSA = SuffixArrayGenerator::GetPos(elems[0]) ;
+    result.lastSA = SuffixArrayGenerator::GetPos(elems[size - 1]) ;
+    for (i = 0 ; i < size ; ++i)
     {
-      while (BWT.GetElemWordIndex(bwtFilled) == BWT.GetElemWordIndex(bwtFilled + skipLength))
-      {
-        ++skipLength ;
-      }
-    }
-    pArg->skippedBWT = skipLength ;
-    
-    bool setFirstPrecomputeW = false ;
-    for (i = 0 ; i < size ; ++i, ++bwtFilled)
-    {
-      if (i >= (size_t)skipLength)
-      {
-        if (saChunk[i] == 0)
-        {
-          *(pArg->pFirstISA) = bwtFilled ;
-          BWT.Write(bwtFilled, T.Read(n - 1)) ;
-        }
-        else
-          BWT.Write(bwtFilled, T.Read( saChunk[i] - 1 ) ) ;
+      size_t sa = SuffixArrayGenerator::GetPos(elems[i]) ;
+      bwtWriter.Add( SuffixArrayGenerator::GetPrecedingChar(elems[i]) ) ;
+      if (sa == 0)
+        firstISA = start + i ;
 
-        if (param.sampledSA != NULL && bwtFilled % param.sampleRate == 0)
-          param.sampledSA[bwtFilled / param.sampleRate] = saChunk[i] ;
+      if (start + i == nextSample)
+      {
+        size_t x = param.convertSA ? param.convertSA(sa) : sa ;
+        sampleWriter.Add(x) ;
+        result.sampledSAMax = MAX(result.sampledSAMax, x) ;
+        nextSample += sampleRate ;
       }
 
-      if (param.precomputedRange != NULL)
-      {
-        int width = param.precomputeWidth ;
-        WORD w = 0 ;
-        
-        if (saChunk[i] + width <= n)
-        {
-          w = T.PackRead(saChunk[i], width) ;
-          if (!setFirstPrecomputeW && tid > 0)
-          {
-            pArg->firstPrecomputeW = w ;
-            pArg->firstPrecomputeWLen = 1 ;
-            setFirstPrecomputeW = true ;
-          }
-          else
-          {
-            if (w == pArg->firstPrecomputeW && tid > 0)
-            {
-              ++pArg->firstPrecomputeWLen ;
-            }
-            else
-            {
-              if (param.precomputedRange[w].second == 0)
-                param.precomputedRange[w].first = bwtFilled ;
-              ++param.precomputedRange[w].second ;
-            }
-          }
-        } 
-        /*else // ignore the case near the end of the string
-          {
-          w = T.PackRead(saChunk[i], n - saChunk[i]) ;
-        //size_t used = n - saChunk[i] ;
-        //w = (T.PackRead(0, w - used)) << used | w
-        }*/
-      }
-
-      // Since we are not inserting to the map structure, this should not affect the results
-      if (param.selectedISA.size() != 0 )
-      {
-        if (param.selectedISA.find(saChunk[i]) != param.selectedISA.end()) 
-          param.selectedISA[saChunk[i]] = bwtFilled ;
-      }
+      if (SuffixArrayGenerator::IsSelected(elems[i]))
+        result.selectedISA.push_back( std::make_pair(sa, start + i) ) ;
 
       if (param.maxLcp > 0 && i > 0)
-      {
-        //TODO: need to address the racing for the semiLcpBits
-        SetSemiLcpBit(T, n, saChunk[i], saChunk[i - 1], pArg->accuChunkSize + i, 
-            param.maxLcp, param.semiLcpGreater, param.semiLcpEqual) ;
-      }
-
-      if (param.hasEndMarker && bwtFilled < param.endMarkerCnt)
-      {
-        // The endmarkers are always in the first of the SA, so we can directly 
-        // use bwtFilled for endMarkerSA
-        param.endMarkerSA[bwtFilled] = saChunk[i] ;
-      }
+        SetSemiLcpBit(T, n, sa, SuffixArrayGenerator::GetPos(elems[i - 1]), start + i, param) ;
     }
 
-    if (param.maxLcp > 0 && pArg->accuChunkSize > 0) // ignore the very first SA in the whole array
-      SetSemiLcpBit(T, n, saChunk[0], pArg->prevChunkLastSA, pArg->accuChunkSize, 
-          param.maxLcp, param.semiLcpGreater, param.semiLcpEqual) ;                 
-    pthread_exit(NULL) ;
+    // The endmarkers are always in the first of the SA, so we can directly use the index
+    if (param.hasEndMarker)
+      for (i = 0 ; i < size && start + i < param.endMarkerCnt ; ++i)
+        param.endMarkerSA[start + i] = SuffixArrayGenerator::GetPos(elems[i]) ;
+  }
+
+  // Reverse the order of the width characters in w
+  static size_t ReverseChars(size_t w, int width, int charBits)
+  {
+    size_t ret = 0 ;
+    for (int i = 0 ; i < width ; ++i, w >>= charBits)
+      ret = (ret << charBits) | (w & MASK(charBits)) ;
+    return ret ;
+  }
+
+  // Get the ranges from the number of occurrence of each prefix.
+  // Before: precomputedRange[w].second is the count, where the first character of the prefix is in the highest bits of w
+  // After: the first character is in the lowest bits, the same as FixedSizeElemArray::PackRead
+  static void CountToPrecomputedRange(const FixedSizeElemArray &T, size_t n, struct _FMBuilderParam &param)
+  {
+    size_t i ;
+    const int width = param.precomputeWidth ;
+    const int charBits = T.GetElemLength() ;
+    std::pair<size_t, size_t> *range = param.precomputedRange ;
+
+    // The suffixes with less than width characters should not be counted, but they affect the start
+    std::vector<size_t> shortSuffixes ;
+    for (i = 1 ; i < (size_t)width && i <= n ; ++i)
+    {
+      size_t w = T.PackReadRev(n - i, i) << ((width - i) * charBits) ;
+      shortSuffixes.push_back(w) ;
+      --range[w].second ;
+    }
+    std::sort(shortSuffixes.begin(), shortSuffixes.end()) ;
+
+    size_t sum = 0 ;
+    size_t j = 0 ;
+    for (i = 0 ; i < param.precomputeSize ; ++i)
+    {
+      for ( ; j < shortSuffixes.size() && shortSuffixes[j] <= i ; ++j)
+        ++sum ;
+      range[i].first = range[i].second > 0 ? sum : 0 ;
+      sum += range[i].second ;
+    }
+
+    ParallelUtils::RunThreads(param.threadCnt, [&](int tid)
+    {
+      size_t block = DIV_CEIL(param.precomputeSize, param.threadCnt) ;
+      size_t end = MIN(block * (tid + 1), param.precomputeSize) ;
+      for (size_t w = block * tid ; w < end ; ++w)
+      {
+        size_t r = ReverseChars(w, width, charBits) ;
+        if (w < r)
+          std::swap(range[w], range[r]) ;
+      }
+    }) ;
+  }
+
+  // Checkpoint ===================================================
+  static uint64_t MixHash(uint64_t h, uint64_t x)
+  {
+    h = (h ^ x) * 0x9e3779b97f4a7c15ull ;
+    return h ^ (h >> 32) ;
+  }
+
+  // The identity of the text and the parameters
+  static uint64_t GetCheckpointTag(const FixedSizeElemArray &T, size_t n, const struct _FMBuilderParam &param)
+  {
+    size_t i ;
+    uint64_t ret = MixHash(2, n) ; // 2: the version of the checkpoint files
+    const WORD *W = T.GetData() ;
+    size_t fullWords = n * T.GetElemLength() / WORDBITS ;
+    for (i = 0 ; i < fullWords ; ++i)
+      ret = MixHash(ret, W[i]) ;
+    for (i = fullWords * WORDBITS / T.GetElemLength() ; i < n ; ++i)
+      ret = MixHash(ret, T.Read(i)) ;
+    ret = MixHash(ret, param.saDcv) ;
+    ret = MixHash(ret, param.sampleRate) ;
+    ret = MixHash(ret, param.precomputeWidth) ;
+    ret = MixHash(ret, param.convertSAMax) ;
+    ret = MixHash(ret, param.checkpointTag) ;
+    for (std::map<size_t, size_t>::const_iterator iter = param.selectedISA.begin() ;
+        iter != param.selectedISA.end() ; ++iter)
+      ret = MixHash(ret, iter->first) ;
+    return ret ;
+  }
+
+  // The file is complete under its final name even if the program is killed when writing.
+  static FILE *OpenCheckpoint(const struct _FMBuilderParam &param, const char *suffix, const char *mode)
+  {
+    std::string name = param.checkpointFilePrefix + suffix + (mode[0] == 'w' ? ".tmp" : "") ;
+    FILE *fp = fopen(name.c_str(), mode) ;
+    if (fp == NULL && mode[0] == 'w')
+      Utils::PrintLog("WARNING: cannot write the checkpoint file.") ;
+    return fp ;
+  }
+
+  static bool CloseWrittenCheckpoint(const struct _FMBuilderParam &param, const char *suffix, FILE *fp)
+  {
+    std::string name = param.checkpointFilePrefix + suffix ;
+    bool success = !ferror(fp) ;
+    success = (fclose(fp) == 0) && success ;
+    success = success && rename((name + ".tmp").c_str(), name.c_str()) == 0 ;
+    if (!success)
+      Utils::PrintLog("WARNING: the checkpoint file is not written.") ;
+    return success ;
+  }
+
+  static void SaveCheckpointStep(const struct _FMBuilderParam &param, size_t step)
+  {
+    FILE *fp = OpenCheckpoint(param, ".1", "w") ;
+    if (fp == NULL)
+      return ;
+    fprintf(fp, "%lu", step) ;
+    CloseWrittenCheckpoint(param, ".1", fp) ;
+  }
+
+  static void SaveInitCheckpoint(const struct _FMBuilderParam &param, uint64_t tag, SuffixArrayGenerator &saGenerator)
+  {
+    // The finished chunks of an earlier run could have other boundaries
+    remove((param.checkpointFilePrefix + ".3").c_str()) ;
+    FILE *fp = OpenCheckpoint(param, ".2", "w") ;
+    if (fp == NULL)
+      return ;
+    SAVE_VAR(fp, tag) ;
+    saGenerator.Save(fp) ;
+    if (CloseWrittenCheckpoint(param, ".2", fp))
+      SaveCheckpointStep(param, 1) ;
+  }
+
+  static bool LoadInitCheckpoint(const struct _FMBuilderParam &param, uint64_t tag, const FixedSizeElemArray &T, size_t n, SuffixArrayGenerator &saGenerator)
+  {
+    FILE *fp = OpenCheckpoint(param, ".2", "r") ;
+    if (fp == NULL)
+      return false ;
+    uint64_t fileTag = 0 ;
+    bool ret = LOAD_VAR(fp, fileTag) == 1 && fileTag == tag
+      && saGenerator.Load(fp, T, n) ;
+    fclose(fp) ;
+    return ret ;
+  }
+
+  static void SaveBwtCheckpoint(struct _FMBuilderParam &param, uint64_t tag, size_t finishedChunks, FixedSizeElemArray &BWT, size_t firstISA, size_t lastSA)
+  {
+    FILE *fp = OpenCheckpoint(param, ".3", "w") ;
+    if (fp == NULL)
+      return ;
+    SAVE_VAR(fp, tag) ;
+    SAVE_VAR(fp, finishedChunks) ;
+    BWT.Save(fp) ;
+    SAVE_VAR(fp, firstISA) ;
+    param.sampledSA.Save(fp) ;
+    SAVE_VAR(fp, param.sampledSAMax) ;
+    SAVE_ARR(fp, param.precomputedRange, param.precomputeSize) ;
+    for (std::map<size_t, size_t>::iterator iter = param.selectedISA.begin() ;
+        iter != param.selectedISA.end() ; ++iter)
+      SAVE_VAR(fp, iter->second) ;
+    if (param.hasEndMarker)
+      SAVE_ARR(fp, param.endMarkerSA, param.endMarkerCnt) ;
+    if (param.maxLcp > 0)
+    {
+      SAVE_ARR(fp, param.semiLcpGreater, Utils::BitsToWords(param.n)) ;
+      SAVE_ARR(fp, param.semiLcpEqual, Utils::BitsToWords(param.n)) ;
+    }
+    SAVE_VAR(fp, lastSA) ;
+    if (CloseWrittenCheckpoint(param, ".3", fp))
+      SaveCheckpointStep(param, finishedChunks + 1) ;
+  }
+
+  // @return: the number of finished chunks. 0 if the file is not for this run.
+  static size_t LoadBwtCheckpoint(struct _FMBuilderParam &param, uint64_t tag, FixedSizeElemArray &BWT, size_t &firstISA, size_t &lastSA)
+  {
+    FILE *fp = OpenCheckpoint(param, ".3", "r") ;
+    if (fp == NULL)
+      return 0 ;
+    uint64_t fileTag = 0 ;
+    size_t finishedChunks = 0 ;
+    if (LOAD_VAR(fp, fileTag) == 1 && fileTag == tag)
+    {
+      LOAD_VAR(fp, finishedChunks) ;
+      BWT.Load(fp) ;
+      LOAD_VAR(fp, firstISA) ;
+      param.sampledSA.Load(fp) ;
+      LOAD_VAR(fp, param.sampledSAMax) ;
+      LOAD_ARR(fp, param.precomputedRange, param.precomputeSize) ;
+      for (std::map<size_t, size_t>::iterator iter = param.selectedISA.begin() ;
+          iter != param.selectedISA.end() ; ++iter)
+        LOAD_VAR(fp, iter->second) ;
+      if (param.hasEndMarker)
+        LOAD_ARR(fp, param.endMarkerSA, param.endMarkerCnt) ;
+      if (param.maxLcp > 0)
+      {
+        LOAD_ARR(fp, param.semiLcpGreater, Utils::BitsToWords(param.n)) ;
+        LOAD_ARR(fp, param.semiLcpEqual, Utils::BitsToWords(param.n)) ;
+      }
+      if (LOAD_VAR(fp, lastSA) != 1)
+      {
+        Utils::PrintLog("ERROR: the checkpoint file %s.3 is damaged, please remove it.", param.checkpointFilePrefix.c_str()) ;
+        exit(EXIT_FAILURE) ;
+      }
+    }
+    fclose(fp) ;
+    return finishedChunks ;
   }
 
 public:
@@ -326,18 +409,18 @@ public:
     param.n = n ;
     
     param.sampleSize = DIV_CEIL(n, param.sampleRate) ;
-    param.sampledSA = (size_t *)malloc(sizeof(size_t) * DIV_CEIL(n, param.sampleRate)) ;
+    param.sampledSA.Malloc( MAX(Utils::CountBits(param.convertSA ? param.convertSAMax : n - 1), 1), param.sampleSize) ;
+    param.sampledSAMax = 0 ;
 
-    if (param.precomputeWidth > 0)
+    if (param.precomputeWidth > 0 && param.precomputeWidth * chrbit < WORDBITS)
     {
       size_t size = 1ull<<(chrbit * param.precomputeWidth) ;
       param.precomputeSize = size ;  
-      param.precomputedRange = (std::pair<size_t, size_t> *)malloc(
-          sizeof(std::pair<size_t, size_t>) * size) ;
-      for (i = 0 ; i < size ; ++i)
+      param.precomputedRange = (std::pair<size_t, size_t> *)calloc(size, sizeof(std::pair<size_t, size_t>)) ;
+      if (param.precomputedRange == NULL)
       {
-        param.precomputedRange[i].first = 0 ;
-        param.precomputedRange[i].second = 0 ;
+        Utils::PrintLog("ERROR: precomputeWidth %d is too large.", param.precomputeWidth) ;
+        exit(1) ;
       }
     }
     else
@@ -345,7 +428,7 @@ public:
       // Since we did not explicitly store the end of the text,
       //   we need an informative start position, otherwise the range
       //   may include the text end. (I think).
-      Utils::PrintLog("precomputeWidth has to be greater than 0.\n") ;
+      Utils::PrintLog("precomputeWidth has to be greater than 0, and the prefix has to fit in a word.\n") ;
       exit(1) ;
     }
 
@@ -365,76 +448,56 @@ public:
     }
   }
 
+  // The memory (bytes) used when building BWT, other than the batch of suffixes to sort
+  static size_t EstimateFixedSpace(size_t n, int alphabetBits, int dcv, const struct _FMBuilderParam &param)
+  {
+    int saBits = Utils::CountBits(param.convertSA ? param.convertSAMax : n) ;
+    return Utils::BitsToWordBytes(n * alphabetBits) * 2 // The input text and the output BWT
+      + Utils::BitsToWordBytes(DIV_CEIL(n, param.sampleRate) * saBits) // sampledSA
+      + (1ull<<(alphabetBits * param.precomputeWidth)) * sizeof(param.precomputedRange[0])
+      + SuffixArrayGenerator::EstimateDcRankSpace(n, dcv) ;
+  }
+
   // Determine the parameters for block size and difference cover size
   //   based on memory requirement (bytes).
-  // Assume mem is quite large.
   static void InferParametersGivenMemory(size_t n, int alphabetSize, size_t memory,
       struct _FMBuilderParam &param)
   {
-    size_t logBlockSize ;
-    size_t dcv ;
-    size_t alphabetBits = Utils::Log2Ceil(alphabetSize) ; 
-
-    size_t bestTime = POSITIVE_INF ;
+    const int alphabetBits = Utils::Log2Ceil(alphabetSize) ; 
+    const size_t minBlockSize = 1<<16 ;
+    const size_t enoughBatches = 64 ; // Going through the text this many times is still faster than sorting
     size_t bestBlockSize = 0 ;
-    size_t bestDcv = 0 ;
-		
-    if (2 * n * alphabetBits / 8 > memory) // The input text and the output BWT
+    int bestDcv = 0 ;
+    // A larger period needs less memory, but is slower for repetitive sequences.
+    for (int dcv = 4096 ; dcv <= 16384 ; dcv *= 2)
     {
-      if (param.printLog)
-        Utils::PrintLog("WARNING: memory is not enough for other block size and dcv values, will use the default.") ;
-      return ;
-    }
-    
-    memory -= 2 * n * alphabetBits / 8 ;
-    for (dcv = 512 ; dcv <= 8196 ; dcv *= 2)
-    {
-      size_t dcSize = DIV_CEIL(n, dcv) * DifferenceCover::EstimateCoverSize(dcv) ;
-      for (logBlockSize = 24 ; logBlockSize <= 50 ; ++logBlockSize)
-      {
-        size_t blockSize = 1ull<<logBlockSize ;
-        //if (blockSize >= n / param.threadCnt)
-        //  break ;
-        size_t space = (2 * param.threadCnt * blockSize // SA position, SA result
-            + dcSize // SA value for difference cover 
-            + SuffixArrayGenerator::EstimateChunkCount(n, blockSize, dcv) * dcv // _cutLCP 
-            + DIV_CEIL(n, param.sampleRate) // sampledSA
-            + (1ull<<(alphabetBits * param.precomputeWidth))*2 // precompted width
-            ) * WORDBYTES ;  
-        
-        if (space <= memory)
-        {
-          size_t iterations = DIV_CEIL(n, (param.threadCnt * blockSize)) ;
-          size_t time = dcSize * Utils::Log2Ceil(n) // sort difference cover 
-            + iterations * n * dcv // making cuts
-            + iterations * (blockSize * Utils::Log2Ceil(blockSize) + dcv * blockSize) ; // sort block
-          //printf("%lu(%lu) %lu %lu. %lu %lu. %lu\n", dcv, dcSize, blockSize, iterations, 
-          //    space, time, memory) ; 
-          if (time < bestTime)
-          {
-            bestBlockSize = blockSize ;
-            bestDcv = dcv ;
-            bestTime = time ;
-          }
-        }
-        else
-          break ;
-      }
+      size_t space = EstimateFixedSpace(n, alphabetBits, dcv, param) ;
+      space += memory / 20 + 16000000 ; // For others, like the taxonomy and the buffers of the threads
+      if (space >= memory)
+        continue ;
+      size_t blockSize = (memory - space) / sizeof(struct _suffixElem) / param.threadCnt ;
+      if (blockSize < minBlockSize || blockSize < bestBlockSize / 4 * 5)
+        continue ;
+      bestBlockSize = blockSize ;
+      bestDcv = dcv ;
+      if (blockSize * param.threadCnt >= n / enoughBatches)
+        break ;
     }
 
     if (bestDcv != 0)
     {
       param.saBlockSize = bestBlockSize ;
       param.saDcv = bestDcv ;
-
-      if (param.printLog)
-      {
-        Utils::PrintLog("Estimated block size: %lu; dcv:%d",
-            param.saBlockSize, param.saDcv) ;
-      }
     }
-    else if (param.printLog)
-        Utils::PrintLog("WARNING: memory is not enough for other block size and dcv values, will use the default.") ;
+    else
+    {
+      param.saBlockSize = minBlockSize ;
+      param.saDcv = 16384 ;
+      Utils::PrintLog("WARNING: the memory limit is too small. It needs at least %lu MB.", 
+((EstimateFixedSpace(n, alphabetBits, param.saDcv, param) + minBlockSize * param.threadCnt * sizeof(struct _suffixElem)) / 19 * 20 + 16000000) / 1000000 + 2) ;
+    }
+    if (param.printLog)
+      Utils::PrintLog("Estimated block size: %lu; dcv:%d", param.saBlockSize, param.saDcv) ;
   }
 
   // T: text
@@ -445,345 +508,121 @@ public:
       FixedSizeElemArray &BWT, size_t &firstISA,
       struct _FMBuilderParam &param)
   {
-    size_t i, j, k ;
+    size_t i, j ;
+    const int threadCnt = MAX(param.threadCnt, (size_t)1) ;
     SuffixArrayGenerator saGenerator ;
-   
-    size_t checkpointStep = 0 ; // start from the beginning
+    MallocAuxiliaryData(T, T.GetElemLength(), n, param) ; 
+
+    // The suffixes sorted together, which determines the memory usage. 
+    size_t batchSize = GetBatchSize(n, param.saBlockSize, threadCnt) ;
+    // Use more chunks than threads to balance the load. Smaller chunks are also faster to sort.
+    size_t chunkSize = MIN(MAX(batchSize / (4 * threadCnt), (size_t)1), (size_t)1<<21) ;
+
+    uint64_t checkpointTag = 0 ;
+    bool initialized = false ;
     if (param.hasCheckpointFile)
     {
-      FILE *fp = fopen((param.checkpointFilePrefix + ".1").c_str(), "r") ;
-      if (fp != NULL)
-      {
-        fscanf(fp, "%lu", &checkpointStep) ;
-        fclose(fp) ;
-      }
+      checkpointTag = GetCheckpointTag(T, n, param) ;
+      initialized = LoadInitCheckpoint(param, checkpointTag, T, n, saGenerator) ;
+      if (initialized && param.printLog)
+        Utils::PrintLog("Load %lu chunks from the checkpoint file.", saGenerator.GetChunkCount()) ;
     }
-
-    size_t cutCnt = 0 ;
-    if (checkpointStep < 1)
+    if (!initialized)
     {
       if (param.printLog)
         Utils::PrintLog("Generate difference cover and chunks.") ;
-      cutCnt = saGenerator.Init(T, n, param.saBlockSize, param.saDcv, alphabetSize) ;
-      if (param.printLog)
-        Utils::PrintLog("Found %lu chunks.", cutCnt) ;
-      
+      saGenerator.Init(T, n, chunkSize, param.saDcv, batchSize, threadCnt) ;
       if (param.hasCheckpointFile)
-      {
-        FILE *fp = fopen((param.checkpointFilePrefix + ".2").c_str(), "w") ;
-        saGenerator.Save(fp) ;
-        fclose(fp);
-
-        fp = fopen((param.checkpointFilePrefix + ".1").c_str(), "w") ;
-        fprintf(fp, "1") ;
-        fclose(fp);
-      }
+        SaveInitCheckpoint(param, checkpointTag, saGenerator) ;
     }
-    else // checkpointStep >= 1
-    {
-      FILE *fp = fopen((param.checkpointFilePrefix + ".2").c_str(), "r") ;
-      saGenerator.Load(fp) ;
-      fclose(fp);
+    const size_t chunkCnt = saGenerator.GetChunkCount() ;
+    if (param.printLog)
+      Utils::PrintLog("Found %lu chunks.", chunkCnt) ;
 
-      cutCnt = saGenerator.GetChunkCount() ;
-      if (param.printLog)
-        Utils::PrintLog("Load %lu chunks from the checkpoint file.", cutCnt) ;
-    }
-
-    size_t alphabetBits = Utils::Log2Ceil(alphabetSize) ;
-    MallocAuxiliaryData(T, alphabetBits, n, param) ; 
-    BWT.Malloc(alphabetBits, n) ;
-       
-    pthread_t *threads = (pthread_t *)malloc(sizeof(*threads) * param.threadCnt) ;
-    struct _FMBuilderChunkThreadArg *chunkThreadArgs ;
-    struct _FMBuilderSASortThreadArg *saSortThreadArgs ; 
-    struct _FMBuilderPostprocessThreadArg *postprocessThreadArgs ;
-    pthread_attr_t attr ;
-
-    pthread_attr_init( &attr ) ;
-    pthread_attr_setdetachstate( &attr, PTHREAD_CREATE_JOINABLE ) ;
-    size_t **sa ; // suffix array chunks
-    size_t *saChunkSize ; // actual size
-    size_t *saChunkCapacity ; // the memory capacity
-
-    size_t pthreadStackSize, estimatedStackSize ;
-    pthread_attr_getstacksize(&attr, &pthreadStackSize) ;
-    estimatedStackSize = param.saDcv * 500 ;
-    if (estimatedStackSize > pthreadStackSize) 
-    {
-      if (!pthread_attr_setstacksize(&attr, estimatedStackSize))
-      {
-        Utils::PrintLog("Increased the pthread stack size from %lu to %lu.", pthreadStackSize, estimatedStackSize) ;
-      }
-      else
-      {
-        Utils::PrintLog("WARNING: Could not set the pthread stack size with estimated stack size %lu. Please try a different difference cover and block size parameters if the program crashes later.", estimatedStackSize) ;
-      }
-    }
-
-    chunkThreadArgs = new struct _FMBuilderChunkThreadArg[param.threadCnt] ;
-    for (i = 0 ; i < param.threadCnt ; ++i)
-    {
-      chunkThreadArgs[i].tid = i ;
-      chunkThreadArgs[i].threadCnt = param.threadCnt ;
-      chunkThreadArgs[i].saGenerator = &saGenerator ;
-      chunkThreadArgs[i].T = &T ;
-      chunkThreadArgs[i].n = n ;
-    }
-
-    sa = (size_t **)malloc(sizeof(sa[0]) * param.threadCnt) ;
-    saChunkSize = (size_t *)malloc(sizeof(saChunkSize) * param.threadCnt) ;
-    saChunkCapacity = (size_t *)malloc(sizeof(saChunkCapacity) * param.threadCnt) ;
-    saSortThreadArgs = (struct _FMBuilderSASortThreadArg*)malloc(sizeof(struct _FMBuilderSASortThreadArg) * param.threadCnt) ; 
-    for (i = 0 ; i < param.threadCnt ; ++i)
-    {
-      sa[i] = NULL ;
-      saChunkSize[i] = 0 ;
-      saChunkCapacity[i] = 0 ;
-
-      saSortThreadArgs[i].tid = i ;
-      saSortThreadArgs[i].threadCnt = param.threadCnt ;
-      saSortThreadArgs[i].saGenerator = &saGenerator ;
-      saSortThreadArgs[i].T = &T ;
-      saSortThreadArgs[i].n = n ;
-    }
-
-    postprocessThreadArgs = (struct _FMBuilderPostprocessThreadArg*)malloc(sizeof(*postprocessThreadArgs) * param.threadCnt) ;
-    for (i = 0 ; i < param.threadCnt ; ++i)
-    {
-      postprocessThreadArgs[i].tid = i ;
-      postprocessThreadArgs[i].threadCnt = param.threadCnt ;
-      postprocessThreadArgs[i].T = &T ;
-      postprocessThreadArgs[i].BWT = &BWT ;
-      postprocessThreadArgs[i].n = n ;
-      postprocessThreadArgs[i].pFirstISA = &firstISA ;
-      postprocessThreadArgs[i].builderParam = &param ;
-    }
-
-    size_t lastSA = 0 ; // record the last SA from previous batch or chunk
-    size_t accuChunkSizeForSort = 0 ; // accumulated chunk size
-    i = 0 ;
-    
-    if (param.dumpSaFp)
-      fwrite(&n, sizeof(size_t), 1, param.dumpSaFp) ;
-
-    // Load from the check point
+    BWT.Malloc(T.GetElemLength(), n) ;
+    firstISA = 0 ;
+    size_t lastSA = 0 ; // the last SA from the previous batch
     size_t chunkStart = 0 ;
-    if (checkpointStep > 1)
+    if (initialized)
     {
-      chunkStart = (checkpointStep - 1) ;
-      
-      // .3: filled BWT. firstISA. 
-      //  followed by sampledSA, precomputedRange, selectedISA, endMarkerSA, lastSA, accuChunkSizeForSort
-      FILE *fp = fopen((param.checkpointFilePrefix + ".3").c_str(), "r") ;
-      BWT.Load(fp) ;
-      LOAD_VAR(fp, firstISA) ;
-      
-      LOAD_ARR(fp, param.sampledSA, param.sampleSize) ;
-      LOAD_ARR(fp, param.precomputedRange, param.precomputeSize) ;
-      size_t size ;
-      LOAD_VAR(fp, size) ;
-      for (i = 0 ; i < size ; ++i)
-      {
-        size_t a, b ;
-        LOAD_VAR(fp, a) ;
-        LOAD_VAR(fp, b) ;
-        param.selectedISA[a] = b ;
-      }
-      if (param.hasEndMarker)
-        LOAD_ARR(fp, param.endMarkerSA, param.endMarkerCnt) ;
-      LOAD_VAR(fp, lastSA) ;
-      LOAD_VAR(fp, accuChunkSizeForSort) ;  
-
-      fclose(fp) ;
-      if (param.printLog)
+      chunkStart = LoadBwtCheckpoint(param, checkpointTag, BWT, firstISA, lastSA) ;
+      if (param.printLog && chunkStart > 0)
         Utils::PrintLog("Load processed data of the first %lu chunks from the checkpoint file.", chunkStart) ;
     }
 
-    // Start the core iterations
-    for (i = chunkStart ; i < cutCnt ; i += param.threadCnt)
+    if (param.dumpSaFp)
+      fwrite(&n, sizeof(size_t), 1, param.dumpSaFp) ;
+
+    std::vector<size_t> selected ;
+    for (std::map<size_t, size_t>::iterator iter = param.selectedISA.begin() ;
+        iter != param.selectedISA.end() ; ++iter)
+      selected.push_back(iter->first) ;
+
+    // Allocate the memory for the largest batch
+    size_t maxBatch = 0 ;
+    for (i = chunkStart ; i < chunkCnt ; i = j)
     {
-      // Load positions for current batch
+      j = GetBatchEnd(saGenerator, i, batchSize) ;
+      maxBatch = MAX(maxBatch, saGenerator.GetChunkStart(j) - saGenerator.GetChunkStart(i)) ;
+    }
+    struct _suffixElem *elems = SuffixArrayGenerator::MallocElems(maxBatch) ;
+
+    // Start the core iterations
+    size_t savedChunks = chunkStart ;
+    for (i = chunkStart ; i < chunkCnt ; i = j)
+    {
+      j = GetBatchEnd(saGenerator, i, batchSize) ;
+      const size_t batchStart = saGenerator.GetChunkStart(i) ;
       if (param.printLog)
-        Utils::PrintLog("Extract %d chunks. (%lu/%lu chunks finished)", param.threadCnt, i, cutCnt) ;
-      for (j = 0 ; j < param.threadCnt ; ++j)
-      {
-        chunkThreadArgs[j].from = i ;
-        chunkThreadArgs[j].to = (i + param.threadCnt - 1 < n ? i + param.threadCnt - 1 : n - 1) ;
-        pthread_create(&threads[j], &attr, PosInChunk_Thread, (void *)(chunkThreadArgs + j)) ;
-        //PosInChunk_Thread((void *)(chunkThreadArgs + j)) ;
-      }
-
-      if (param.printLog)
-        Utils::PrintLog("Wait for the chunk extraction to finish.") ;
-      for (j = 0 ; j < param.threadCnt ; ++j)
-        pthread_join(threads[j], NULL) ;
-
-      size_t chunkCnt = param.threadCnt ;
-      if (i + chunkCnt >= cutCnt)
-        chunkCnt = cutCnt - i ;
-
-      // concatenate the pos in the chunks
-      for (j = 0 ; j < chunkCnt ; ++j)
-      {
-        size_t totalSize = 0 ;
-        for (k = 0 ; k < param.threadCnt ; ++k)
-          totalSize += chunkThreadArgs[k].pos[j].size() ;
-        saChunkSize[j] = totalSize ; 
-        if (totalSize > saChunkCapacity[j])
-        {
-          free(sa[j]) ;
-          saChunkCapacity[j] = totalSize ;
-          sa[j] = (size_t *)malloc(sizeof(sa[j]) * totalSize) ;
-        }
-
-        totalSize = 0 ;
-        for (k = 0 ; k < param.threadCnt ; ++k)
-        {
-          memcpy(sa[j] + totalSize, chunkThreadArgs[k].pos[j].data(),
-              sizeof(sa[j][0]) * chunkThreadArgs[k].pos[j].size()) ;
-          totalSize += chunkThreadArgs[k].pos[j].size() ;
-          std::vector<size_t>().swap(chunkThreadArgs[k].pos[j]) ;
-        }
-      }
-
-      // Submit the batch of chunks to sorting 
-      if (param.printLog)
-        Utils::PrintLog("Submit %d chunks.", chunkCnt) ;
-      for (j = 0 ; j < chunkCnt ; ++j)
-      {
-        if (param.printLog)
-          Utils::PrintLog("Chunk %d elements: %llu", j, saChunkSize[j]) ;
-        saSortThreadArgs[j].sa = sa[j] ;
-        saSortThreadArgs[j].saSize = saChunkSize[j] ;
-        saSortThreadArgs[j].accuChunkSize = accuChunkSizeForSort ;
-        accuChunkSizeForSort += saChunkSize[j] ;
-        pthread_create(&threads[j], &attr, SortSA_Thread, (void *)(saSortThreadArgs + j)) ;
-        //SortSA_Thread( (void *)(saSortThreadArgs + j)) ;
-      }
-
-      // Wait for current batch to finish
-      if (param.printLog)
-        Utils::PrintLog("Wait for the chunk sort to finish.") ;
-      for (j = 0 ; j < chunkCnt ; ++j)
-      {
-        pthread_join(threads[j], NULL) ;
-        
-        if (param.dumpSaFp)
-          fwrite(saSortThreadArgs[j].sa, sizeof(saSortThreadArgs[j].sa[0]), 
-              saSortThreadArgs[j].saSize, param.dumpSaFp) ;
-      }
-
-      // Process the information from the chunks. 
-      if (param.printLog)
-        Utils::PrintLog("Postprocess %d chunks.", chunkCnt) ;
+        Utils::PrintLog("Extract and sort %lu suffixes in %lu chunks. (%lu/%lu chunks finished)", 
+            saGenerator.GetChunkStart(j) - batchStart, j - i, i, chunkCnt) ;
+      saGenerator.ExtractChunks(i, j, selected, threadCnt, elems) ;
       
-      for (j = 0 ; j < chunkCnt ; ++j)
+      std::vector<struct _chunkResult> results(j - i) ;
+      std::atomic<size_t> nextChunk(i) ;
+      ParallelUtils::RunThreads(threadCnt, [&](int tid)
       {
-        postprocessThreadArgs[j].saChunk = sa[j] ;
-        postprocessThreadArgs[j].saSize = saChunkSize[j] ;
-        postprocessThreadArgs[j].accuChunkSize = saSortThreadArgs[j].accuChunkSize ;
-        
-        // Variables that needed to simplify the overlap between previous chunk and current chunk.
-        postprocessThreadArgs[j].skippedBWT = 0 ;
-        postprocessThreadArgs[j].firstPrecomputeW = 0 ;
-        postprocessThreadArgs[j].firstPrecomputeWLen = 0 ;
-        
-        // the last element from previous chunk. 
-        postprocessThreadArgs[j].prevChunkLastSA = lastSA ;
-        lastSA = sa[j][ saChunkSize[j] - 1 ] ;
-      
-        pthread_create(&threads[j], &attr, Postprocess_Thread, (void *)(postprocessThreadArgs + j)) ;
+        size_t c ;
+        while ((c = nextChunk.fetch_add(1)) < j)
+        {
+          struct _suffixElem *chunk = elems + (saGenerator.GetChunkStart(c) - batchStart) ;
+          size_t size = saGenerator.GetChunkStart(c + 1) - saGenerator.GetChunkStart(c) ;
+          saGenerator.SortChunk(chunk, size, param.precomputeWidth, param.precomputedRange) ;
+          ProcessSortedChunk(T, n, chunk, size, saGenerator.GetChunkStart(c), BWT, firstISA, param, results[c - i]) ;
+        }
+      }) ;
+
+      for (size_t c = i ; c < j ; ++c)
+      {
+        const struct _chunkResult &result = results[c - i] ;
+        size_t start = saGenerator.GetChunkStart(c) ;
+        if (start == saGenerator.GetChunkStart(c + 1))
+          continue ;
+        param.sampledSAMax = MAX(param.sampledSAMax, result.sampledSAMax) ;
+        for (size_t k = 0 ; k < result.selectedISA.size() ; ++k)
+          param.selectedISA[ result.selectedISA[k].first ] = result.selectedISA[k].second ;
+        if (param.maxLcp > 0 && start > 0)
+          SetSemiLcpBit(T, n, result.firstSA, lastSA, start, param) ;
+        lastSA = result.lastSA ;
       }
 
-      for (j = 0 ; j < chunkCnt ; ++j)
-        pthread_join(threads[j], NULL) ;
-      
-      // Fill in the overlapped portion between SA chunks in BWT
-      // Start from the second chunk.
-      for (j = 1 ; j < chunkCnt ; ++j) 
+      if (param.dumpSaFp)
       {
-        int l ; 
-        //size_t size = postprocessThreadArgs[j].saSize ;
-        size_t *saChunk = postprocessThreadArgs[j].saChunk ;
-        size_t accuChunkSize = postprocessThreadArgs[j].accuChunkSize ;
-
-        for (l = 0 ; l < postprocessThreadArgs[j].skippedBWT ; ++l)
+        for (size_t k = 0 ; k < saGenerator.GetChunkStart(j) - batchStart ; ++k)
         {
-          // Fill in the BWT
-          size_t bwtFilled = accuChunkSize + l ;
-          if (saChunk[l] == 0)
-          {
-            firstISA = bwtFilled ;
-            BWT.Write(bwtFilled, T.Read(n - 1)) ;
-          }
-          else
-            BWT.Write(bwtFilled, T.Read( saChunk[l] - 1 ) ) ;
-
-          if (param.sampledSA != NULL && bwtFilled % param.sampleRate == 0)
-            param.sampledSA[bwtFilled / param.sampleRate] = saChunk[l] ;
+          size_t sa = SuffixArrayGenerator::GetPos(elems[k]) ;
+          fwrite(&sa, sizeof(sa), 1, param.dumpSaFp) ;
         }
-
-        // Fill the precomputew
-        if (param.precomputedRange != NULL)   
-        {
-          WORD w = postprocessThreadArgs[j].firstPrecomputeW ;
-          size_t wlen = postprocessThreadArgs[j].firstPrecomputeWLen ;
-          if (param.precomputedRange[w].second > 0)
-          {
-            param.precomputedRange[w].second += wlen ;
-          }
-          else // This w is the first one to show up.
-          {
-            // This also handles that the same precompute w spans more than one chunk.
-            param.precomputedRange[w].first = accuChunkSize ;
-            param.precomputedRange[w].second = wlen ;
-          }
-        }
-
-        // TODO: Fill the lcp structure
       }
 
-      // i+param.threadCnt is the number of finished blocks at this point
-      if (param.hasCheckpointFile
-          && i > 0 && 
-          (i + param.threadCnt)/ (cutCnt / 10 + 1) > i / (cutCnt / 10 + 1))
+      if (param.hasCheckpointFile && j < chunkCnt && j - savedChunks > chunkCnt / 10)
       {
-        // Reset the main checkpoint tracker to 1 just in case program crashes during the output
-        FILE *fp = fopen((param.checkpointFilePrefix + ".1").c_str(), "w") ;
-        fprintf(fp, "1") ;
-        fclose(fp);
-
-        // .3: filled BWT. firstISA 
-        //  followed by sampledSA, precomputedRange, selectedISA, endMarkerSA, firstISA, lastSA, accuChunkSizeForSort
-        fp = fopen((param.checkpointFilePrefix + ".3").c_str(), "w") ;
-        BWT.Save(fp) ;
-        SAVE_VAR(fp, firstISA) ;
-        
-        SAVE_ARR(fp, param.sampledSA, param.sampleSize) ;
-        SAVE_ARR(fp, param.precomputedRange, param.precomputeSize) ;
-        size_t size = param.selectedISA.size() ;
-        SAVE_VAR(fp, size) ;
-        for (std::map<size_t, size_t>::iterator iter = param.selectedISA.begin() ;
-            iter != param.selectedISA.end() ; ++iter)
-        {
-          size_t a, b ;
-          a = iter->first ;
-          b = iter->second ;
-          SAVE_VAR(fp, a) ;
-          SAVE_VAR(fp, b) ;
-        }
-        if (param.hasEndMarker > 0)
-          SAVE_ARR(fp, param.endMarkerSA, param.endMarkerCnt) ;
-        SAVE_VAR(fp, lastSA) ;
-        SAVE_VAR(fp, accuChunkSizeForSort) ;  
-        fclose(fp) ;
-        
-        fp = fopen((param.checkpointFilePrefix + ".1").c_str(), "w") ;
-        fprintf(fp, "%lu", 1 + (i + param.threadCnt > cutCnt ? cutCnt : i + param.threadCnt) ) ; // 1 + number_of_finished_chunks
-        fclose(fp);
-      } 
-    } // end of the main while loop for populating BWTs
+        SaveBwtCheckpoint(param, checkpointTag, j, BWT, firstISA, lastSA) ;
+        savedChunks = j ;
+      }
+    } // end of the main loop for populating BWTs
+    free(elems) ;
+    CountToPrecomputedRange(T, n, param) ;
     
     // Fill in the selectedSA from selectedISA.
     for (std::map<size_t, size_t>::iterator iter = param.selectedISA.begin() ;
@@ -792,22 +631,26 @@ public:
       param.selectedSA[iter->second] = iter->first ;
     }
     std::map<size_t, size_t>().swap(param.selectedISA) ; // ISA will not be useful
+  }
 
-    free(threads) ;
-    pthread_attr_destroy(&attr) ;
-    delete[] chunkThreadArgs ;
-    for (j = 0 ; j < param.threadCnt ; ++j)
-    {
-      if (sa[j] != NULL)
-      {
-        free(sa[j]) ;
-      }
-    }
-    free(sa) ;
-    free(saChunkSize) ;
-    free(saChunkCapacity) ;
-    free(saSortThreadArgs) ;
-    free(postprocessThreadArgs) ;
+private:
+  // The number of suffixes that are sorted at the same time.
+  // Each batch needs to go through the text once, which is much faster than sorting.
+  // So there is no need to use a large batch if the text is not long.
+  static size_t GetBatchSize(size_t n, size_t blockSize, size_t threadCnt)
+  {
+    size_t ret = MIN(blockSize * threadCnt, MAX((size_t)DIV_CEIL(n, 16), threadCnt<<20)) ;
+    return MAX(ret, threadCnt<<12) ;
+  }
+
+  // The chunks [i, @return) can be sorted together
+  static size_t GetBatchEnd(const SuffixArrayGenerator &saGenerator, size_t i, size_t batchSize)
+  {
+    size_t j = i + 1 ;
+    while (j < saGenerator.GetChunkCount() 
+        && saGenerator.GetChunkStart(j + 1) - saGenerator.GetChunkStart(i) <= batchSize)
+      ++j ;
+    return j ;
   }
 } ;
 }

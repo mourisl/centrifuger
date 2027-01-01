@@ -178,6 +178,109 @@ private:
     return bestTag ;
   }
 
+  // Generate the elements from the plain blocks and one element for each run block
+  struct CompressedGenerator
+  {
+    const FixedSizeElemArray &S ;
+    const WORD *B ; // whether a block is a run block
+    size_t n, b, segmentLen ;
+
+    // f(element)
+    template <class Func>
+    void operator()(size_t seg, Func f) const
+    {
+      Generate(seg, [&](WORD c, int isRunBlock) { f(c) ; }) ;
+    }
+
+    // f(element, whether it is for a run block)
+    template <class Func>
+    void Generate(size_t seg, Func f) const
+    {
+      const size_t end = MIN((seg + 1) * segmentLen, n) ;
+      if (b >= n && seg > 0 && Utils::BitRead(B, 0)) // Only one block for all the segments
+        return ;
+      size_t i, j ;
+      for (i = seg * segmentLen ; i < end ; i = j)
+      {
+        for (j = i ; j < end && !Utils::BitRead(B, j / b) ; j += b)
+          ;
+        S.ForEach(i, MIN(j, end), [&](WORD c) { f(c, 0) ; }) ;
+        for ( ; j < end && Utils::BitRead(B, j / b) ; j += b)
+          f(S.Read(j), 1) ;
+      }
+    }
+  } ;
+
+  // Get the positions on the compressed sequence for the batch functions
+  void LocateBatch(const size_t *p, int m, int *type, size_t *ci, size_t *remainder) const
+  {
+    int k ;
+    size_t bi[SEQUENCE_BATCH_SIZE] ;
+    for (k = 0 ; k < m ; ++k)
+    {
+      bi[k] = p[k] / _b ;
+      _useRunBlock.Prefetch(bi[k]) ;
+    }
+    for (k = 0 ; k < m ; ++k)
+    {
+      type[k] = _useRunBlock.Access(bi[k]) ;
+      remainder[k] = type[k] == 1 ? p[k] - bi[k] * _b : 0 ;
+      ci[k] = p[k] - remainder[k] - (_b - 1) * _useRunBlock.Rank(1, bi[k], /*inclusive=*/0) ;
+      _compressedSeq.Prefetch(ci[k]) ;
+    }
+  }
+
+  // Convert the rank on the compressed sequence to the original sequence, see RankAndTest
+  void AddRunBlockBatch(const ALPHABET *c, int m, const int *type, const bool *isC, const size_t *remainder, size_t *rank) const
+  {
+    int k ;
+    int code[SEQUENCE_BATCH_SIZE] ;
+    for (k = 0 ; k < m ; ++k)
+    {
+      code[k] = -1 ;
+      if (rank[k] > 0 && (_b < _n || (type[k] == 1 && isC[k])))
+      {
+        code[k] = _alphabets.Encode(c[k]) ;
+        _alphabetRB[code[k]].Prefetch(rank[k] - 1) ;
+      }
+    }
+    for (k = 0 ; k < m ; ++k)
+    {
+      if (code[k] >= 0)
+        rank[k] += _alphabetRB[code[k]].Rank(1, rank[k] - 1) * (_b - 1) ;
+      if (type[k] == 1 && isC[k])
+        rank[k] = rank[k] - (_b - 1) + remainder[k] ;
+    }
+  }
+
+  // Split the sequence into segments for the threads. A segment has complete blocks, unless there is only one block.
+  // Each WORD of the block indicator only belongs to one segment.
+  size_t GetSegmentLength(int threadCnt) const
+  {
+    size_t len = MAX(DIV_CEIL(_n, 8 * (size_t)threadCnt), (size_t)1<<20) ;
+    if (_blockCnt > 1)
+      len = DIV_CEIL(len, _b * WORDBITS) * _b * WORDBITS ;
+    return len ;
+  }
+
+  // Find the run blocks, and mark them on B
+  void MarkRunBlocks(const FixedSizeElemArray &S, WORD *B, size_t segmentLen, int threadCnt) const
+  {
+    if (_blockCnt == 1)
+    {
+      if (S.IsRun(0, _n))
+        Utils::BitSet(B, 0) ;
+      return ;
+    }
+    ParallelUtils::ForEach(DIV_CEIL(_n, segmentLen), threadCnt, [&](size_t seg)
+    {
+      const size_t end = MIN((seg + 1) * segmentLen, _n) ;
+      for (size_t i = seg * segmentLen ; i < end ; i += _b)
+        if (S.IsRun(i, MIN(i + _b, _n)))
+          Utils::BitSet(B, i / _b) ;
+    }) ;
+  }
+
 public:
   Sequence_RunBlockOneTree() 
   {
@@ -225,6 +328,11 @@ public:
 
   void Init(const FixedSizeElemArray &S, size_t sequenceLength, const ALPHABET *alphabetMap) 
   {
+    InitWithThreads(S, sequenceLength, alphabetMap, 1) ;
+  }
+
+  void InitWithThreads(const FixedSizeElemArray &S, size_t sequenceLength, const ALPHABET *alphabetMap, int threadCnt) 
+  {
     size_t i, j ;
 
     _n = sequenceLength ;
@@ -234,8 +342,6 @@ public:
       _alphabets.InitFromList(alphabetMap, strlen(alphabetMap)) ;
       alphabetSize = _alphabets.GetSize() ;
     }
-    size_t alphabetBits = Utils::Log2Ceil(alphabetSize) ;
-
     if (_b == 0)
       _b = ComputeBlockSize(S, sequenceLength, alphabetSize) ;
     if (_b == 1)
@@ -243,131 +349,57 @@ public:
     _blockCnt = DIV_CEIL(_n, _b) ;
 
     WORD *B = Utils::MallocByBits(_blockCnt) ; // block indicator 
-    size_t *alphabetCnt = (size_t *)calloc(alphabetSize, sizeof(size_t)) ;
-
-    if (_b != _n)
-    {
-      WORD *blockContent = (WORD *)calloc(_b, sizeof(WORD)) ;
-      for (i = 0 ; i < _n ; i += _b)
-      {
-        uint64_t prevc = S.Read(i) ;
-        blockContent[0] = prevc ;
-        size_t rcnt = 1 ;
-        for (j = 1 ; j < _b && i + j < _n ; ++j)
-        {
-          uint64_t c = S.Read(i + j) ;
-          blockContent[j] = c ;
-          if (c != prevc)
-          {
-            ++rcnt ;
-            prevc = c ;
-          }
-        }
-        if (rcnt == 1)
-        {
-          ++alphabetCnt[prevc] ;
-          Utils::BitSet(B, i / _b) ;
-        }
-        else 
-        {
-          for (j = 0 ; j < _b && i + j < _n ; ++j)
-            ++alphabetCnt[blockContent[j]] ;
-        }
-      }
-      free(blockContent) ;
-    }
-    else if (_n > 0)//_b==_n
-    {
-      uint64_t c = S.Read(0) ;
-      for (i = 1 ; i < _n ; ++i)
-      {
-        if (S.Read(i) != c)
-          break ;
-      }
-
-      if (i == _n)
-      {
-        alphabetCnt[c] = _n ;
-        Utils::BitSet(B, 0) ;
-      } 
-      // Else: when there is no run block. we can set alphabetRB as empty 
-      //   and let rank9 handle the special case
-    }
-
+    const size_t segmentLen = GetSegmentLength(threadCnt) ;
+    const size_t segmentCnt = DIV_CEIL(_n, segmentLen) ;
+    MarkRunBlocks(S, B, segmentLen, threadCnt) ;
     _useRunBlock.SetSelectSpeed(DS_SELECT_SPEED_NO) ;
     _useRunBlock.Init(B, _blockCnt) ;
+
+    // Mark whether each element is for a run block, separately for each alphabet
+    const CompressedGenerator generator{S, B, _n, _b, segmentLen} ;
+    std::vector< std::vector<size_t> > alphabetCnt(segmentCnt + 1, std::vector<size_t>(alphabetSize, 0)) ; // the number before each segment
+    const bool isOneRun = _b == _n && Utils::BitRead(B, 0) ;
+    // When there is no run block. we can set alphabetRB as empty 
+    //   and let rank9 handle the special case
+    const bool useAlphabetRB = _b != _n || isOneRun ;
+    if (useAlphabetRB)
+    {
+      ParallelUtils::ForEach(segmentCnt, threadCnt, [&](size_t seg)
+      {
+        std::vector<size_t> cnt(alphabetSize, 0) ;
+        generator(seg, [&](WORD c) { ++cnt[c] ; }) ;
+        alphabetCnt[seg + 1].swap(cnt) ;
+      }) ;
+      for (i = 0 ; i < segmentCnt ; ++i)
+        for (j = 0 ; j < alphabetSize ; ++j)
+          alphabetCnt[i + 1][j] += alphabetCnt[i][j] ;
+    }
     _alphabetRB = new Bitvector_Plain[alphabetSize] ;
     for (i = 0 ; i < alphabetSize ; ++i)
     {
       _alphabetRB[i].SetSelectSpeed(DS_SELECT_SPEED_NO) ;
-      _alphabetRB[i].Malloc(alphabetCnt[i]) ;
+      _alphabetRB[i].Malloc(isOneRun && i == S.Read(0) ? _n : alphabetCnt[segmentCnt][i]) ;
     }
-
-    // Create a new sequence that is mixed of runblock comrpessed and uncompressed
-    FixedSizeElemArray tmpS ;
-    tmpS.Malloc(S.GetElemLength(), _n) ;
-    size_t size = 0 ; 
-    size_t elemPerWord = size_t(WORDBITS/alphabetBits) ; // each word can hold this number of elements  
-    WORD w = 0 ; // w holding tempoary elements that will be write into tmpS in chunk
-    size_t wElem = 0 ; // How many element w is holding now
-    for (i = 0 ; i < alphabetSize ; ++i)
-      alphabetCnt[i] = 0 ;
-
-    for (i = 0 ; i < _n ; i += _b)
+    if (useAlphabetRB)
     {
-      if (Utils::BitRead(B, i / _b) == 0) // a non-run-block 
+      ParallelUtils::ForEach(segmentCnt, threadCnt, [&](size_t seg)
       {
-        for (j = 0 ; j < _b && i + j < _n ; ++j)
-        {
-          uint64_t c = S.Read(i+j) ;
-          w |= (c << (wElem * alphabetBits)) ;
-          ++alphabetCnt[c] ;
-          ++wElem ;
-          if (wElem >= elemPerWord)
-          {
-            tmpS.PackWrite(size, w, wElem) ;
-            size += wElem ;
-
-            w = 0 ;
-            wElem = 0 ;
-          }
-        }
-      }
-      else // This is a run-block
-      {
-        uint64_t c = S.Read(i) ;
-        w |= (c << (wElem * alphabetBits)) ;
-        _alphabetRB[c].BitSet(alphabetCnt[c]) ;
-        ++alphabetCnt[c] ;
-        ++wElem ;
-        if (wElem >= elemPerWord)
-        {
-          tmpS.PackWrite(size, w, wElem) ;
-          size += wElem ;
-
-          w = 0 ;
-          wElem = 0 ;
-        }
-      }
+        std::vector<PackedRangeWriter> writers ;
+        writers.reserve(alphabetSize) ;
+        for (size_t c = 0 ; c < alphabetSize ; ++c)
+          writers.push_back(PackedRangeWriter(_alphabetRB[c].GetData(), 1, alphabetCnt[seg][c])) ;
+        generator.Generate(seg, [&](WORD c, int isRunBlock) { writers[c].Add(isRunBlock) ; }) ;
+      }) ;
     }
+    ParallelUtils::ForEach(alphabetSize, threadCnt, [&](size_t c) { _alphabetRB[c].Init() ; }) ;
 
-    if (wElem > 0)
-    {
-      tmpS.PackWrite(size, w, wElem) ;
-      size += wElem ;
-
-      w = 0 ;
-      wElem = 0 ;
-    }
-
-    tmpS.SetSize(size) ;
-    //printf("%d %d\n", _b, size) ;
+    // The sequence that is mixed of runblock comrpessed and uncompressed
+    const size_t runBlockCnt = _useRunBlock.Rank(1, _blockCnt) ;
+    const bool lastIsRunBlock = Utils::BitRead(B, _blockCnt - 1) ;
+    const size_t lastBlockLen = _n - (_blockCnt - 1) * _b ;
+    const size_t size = _n - runBlockCnt * (_b - 1) + (lastIsRunBlock ? _b - lastBlockLen : 0) ;
     _compressedSeq.SetSelectSpeed(DS_SELECT_SPEED_NO) ;
-    _compressedSeq.Init(tmpS, size, alphabetMap) ;
-    for (i = 0 ; i < alphabetSize ; ++i)
-    {
-      _alphabetRB[i].Init() ;
-    }
+    _compressedSeq.InitFromSegments(segmentCnt, generator, size, alphabetMap, threadCnt) ;
 
     _space = _useRunBlock.GetSpace() - sizeof(_useRunBlock) ;
     for (i = 0 ; i < alphabetSize ; ++i)
@@ -375,7 +407,6 @@ public:
     _space += _compressedSeq.GetSpace() - sizeof(_compressedSeq) ;
     //printf("%d %d %d\n", sizeof(*this), sizeof(_waveletSeq), sizeof(_runBlockSeq)) ;
     
-    free(alphabetCnt) ;
     free(B) ;
   }
 
@@ -497,6 +528,29 @@ public:
       ret = ret - (_b - 1) + remainder ;
 
     return ret ;
+  }
+
+  void RankAndTestBatch(const ALPHABET *c, const size_t *p, int m, size_t *rank, bool *isC) const
+  {
+    int type[SEQUENCE_BATCH_SIZE] ;
+    size_t ci[SEQUENCE_BATCH_SIZE] = {0} ;
+    size_t remainder[SEQUENCE_BATCH_SIZE] ;
+    LocateBatch(p, m, type, ci, remainder) ;
+    _compressedSeq.RankAndTestBatch(c, ci, m, rank, isC) ;
+    AddRunBlockBatch(c, m, type, isC, remainder, rank) ;
+  }
+
+  void InverseSelectBatch(const size_t *p, int m, size_t *rank, ALPHABET *c) const
+  {
+    int type[SEQUENCE_BATCH_SIZE] ;
+    size_t ci[SEQUENCE_BATCH_SIZE] = {0} ;
+    size_t remainder[SEQUENCE_BATCH_SIZE] ;
+    bool isC[SEQUENCE_BATCH_SIZE] ;
+    LocateBatch(p, m, type, ci, remainder) ;
+    _compressedSeq.InverseSelectBatch(ci, m, rank, c) ;
+    for (int k = 0 ; k < m ; ++k)
+      isC[k] = true ;
+    AddRunBlockBatch(c, m, type, isC, remainder, rank) ;
   }
 
   size_t Select(ALPHABET c, size_t i) const

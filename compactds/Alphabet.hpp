@@ -169,6 +169,8 @@ public:
   bool IsIn(ALPHABET c) const
   {
     size_t i ;
+    if (_method == ALPHABET_CODE_PLAIN && _n > 1)
+      return _alphabetCodeLen[(unsigned char)c] > 0 ;
     for (i = 0 ; i < _n ; ++i)
       if (_alphabetList[i] == c)
         return true ;

@@ -77,6 +77,12 @@ public:
     _n = 0 ;
   }
 
+  // The bits can be changed before Init()
+  WORD *GetData()
+  {
+    return _B ;
+  }
+
   // Use with caution that the _rank and 
   void BitSet(size_t i)
   {
@@ -126,6 +132,12 @@ public:
   int Access(size_t i) const
   {
     return Utils::BitRead(_B, i) ;
+  }
+
+  void Prefetch(size_t i) const
+  {
+    CACHE_PREFETCH(_B + (i >> WORDBITS_WIDTH)) ;
+    _rank.Prefetch(i) ;
   }
 
   // Return the number of 1s before i
@@ -210,7 +222,7 @@ public:
     
     if (_n > 0)
     {
-      _B = Utils::MallocByBits(_n) ;
+      _B = (WORD *)Utils::MallocHuge(Utils::BitsToWordBytes(_n)) ;
       fread(_B, sizeof(*_B), Utils::BitsToWords(_n), fp) ;
       _rank.Load(fp) ;
       _select.Load(fp) ;

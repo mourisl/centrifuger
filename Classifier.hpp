@@ -3,9 +3,12 @@
 
 #include <string.h>
 
+#include <algorithm>
+#include <string>
+#include <vector>
+
 #include "Taxonomy.hpp"
 #include "compactds/FMIndex.hpp"
-#include "compactds/Sequence_Hybrid.hpp"
 #include "compactds/Sequence_RunBlock.hpp"
 #include "compactds/Sequence_RunBlockOneTree.hpp"
 #include "compactds/SimpleVector.hpp"
@@ -83,6 +86,9 @@ struct _BWTHit
     strand = istrand ;
   }
 } ;
+
+// Resolve the positions of the hits after collecting this many
+#define POSITION_BATCH_SIZE 65536
 
 template <class FMseqclass>
 class Classifier
@@ -270,26 +276,80 @@ private:
     return score ;
   }
 
-  //@return: the number of hits 
-  size_t GetHitsFromRead(char *r, size_t len, SimpleVector<struct _BWTHit> &hits) 
+  // The strings to search for a read, and their hits
+  struct _readSearch
   {
-    size_t sp = 0, ep = 0 ;
-    int l = 0 ;
-    int remaining = len ;
-    
-    while (remaining >= _param.minHitLen)
-    {
-      l = _fm.BackwardSearch(r, remaining, sp, ep) ;
-      if (l >= _param.minHitLen && sp <= ep)
-      {
-        struct _BWTHit nh(sp, ep, l, len - remaining, 0) ;
-        hits.PushBack(nh) ;
-      }
+    int strandStringCnt ; // 1 for DNA. The three reading frames for protein
+    std::string s[2][3] ; // 0: minus strand, 1: plus strand
+    SimpleVector<struct _BWTHit> hits[2][3] ;
+  } ;
 
-      // +1 is to skip the base
-      remaining -= (l + 1) ;
+  void InitReadSearch(char *r, struct _readSearch &search)
+  {
+    int k, i, frame ;
+    const int len = strlen(r) ;
+    std::string strands[2] ;
+    strands[1].assign(r, len) ;
+    strands[0] = strands[1] ;
+    if (len > 0)
+      ReverseComplement(&strands[0][0], len) ;
+    search.strandStringCnt = _protein ? 3 : 1 ;
+    for (k = 0 ; k < 2 ; ++k)
+    {
+      for (frame = 0 ; frame < 3 ; ++frame)
+        search.hits[k][frame].Clear() ;
+      if (!_protein)
+      {
+        search.s[k][0].swap(strands[k]) ;
+        continue ;
+      }
+      const std::string &nt = strands[k] ;
+      for (frame = 0 ; frame < 3 ; ++frame)
+      {
+        // The backward search will handle the unknown characters.
+        std::string &aa = search.s[k][frame] ;
+        aa.clear() ;
+        for (i = frame ; i + 2 < len ; i += 3)
+          aa.push_back( DnaToAa(nt[i], nt[i + 1], nt[i + 2]) ) ;
+      }
     }
-    return hits.Size() ;
+  }
+
+  // Find the hits for all the strings together
+  void SearchHits(std::vector<struct _readSearch> &searches, size_t searchCnt)
+  {
+    size_t i ;
+    std::vector<struct _backwardSearchTask> tasks ;
+    std::vector< std::pair<const std::string *, SimpleVector<struct _BWTHit> *> > taskStrings ; 
+    for (i = 0 ; i < searchCnt ; ++i)
+      for (int k = 0 ; k < 2 ; ++k)
+        for (int j = 0 ; j < searches[i].strandStringCnt ; ++j)
+        {
+          const std::string &s = searches[i].s[k][j] ;
+          if ((int)s.size() < _param.minHitLen)
+            continue ;
+          struct _backwardSearchTask t ;
+          memset(&t, 0, sizeof(t)) ;
+          t.s = s.c_str() ;
+          t.m = s.size() ;
+          tasks.push_back(t) ;
+          taskStrings.push_back( std::make_pair(&s, &searches[i].hits[k][j]) ) ;
+        }
+
+    _fm.BackwardSearchBatch(tasks.data(), tasks.size(), [&](size_t k) -> bool
+    {
+      struct _backwardSearchTask &t = tasks[k] ;
+      if ((int)t.l >= _param.minHitLen && t.sp <= t.ep)
+      {
+        struct _BWTHit nh(t.sp, t.ep, t.l, taskStrings[k].first->size() - t.m, 0) ;
+        taskStrings[k].second->PushBack(nh) ;
+      }
+      // +1 is to skip the base
+      if (t.m < t.l + 1 + _param.minHitLen)
+        return false ;
+      t.m -= (t.l + 1) ;
+      return true ;
+    }) ;
   }
 
   // The hit search method has strand bias, so we shall use the other strand
@@ -400,155 +460,48 @@ private:
     } // for k
   }
 
-  // It seems the performance for synchronize mate pair direction works better
-  size_t SearchForwardAndReverseWithWeakMateDirection(char *r1, char *r2, SimpleVector<struct _BWTHit> &hits)
+  // Get the hits of a read for each strand from the search results
+  void GetStrandHits(char *r, struct _readSearch &search, SimpleVector<struct _BWTHit> *strandHits)
   {
-    int i, k, ridx ;
-    
-    hits.Clear() ;
-    SimpleVector<struct _BWTHit> strandHits[2] ; // 0: minus strand, 1: postive strand
-    
-    for (ridx = 0 ; ridx <= 1 ; ++ridx) //0-r1, 1-r2
-    {
-      if (ridx == 1 && r2 == NULL)
-        break ;
-
-      char *r = r1 ;
-      if (ridx == 1)
-        r = r2 ;
-      char *rc = NULL ;
-
-      int rlen = strlen(r) ;
-      rc = strdup(r) ;
-      ReverseComplement(rc, rlen) ;
-
-      strandHits[0].Clear() ; 
-      strandHits[1].Clear() ;
-      //Notice that GetHitsFromRead will not clear the hits
-      GetHitsFromRead(r, rlen, strandHits[1]) ;
-      GetHitsFromRead(rc, rlen, strandHits[0]) ;
-      AdjustHitBoundaryFromStrandHits(r, rc, rlen, strandHits) ;
-      
-      size_t strandScore[2] ;
-      //int strandLongestHit[2] = {0, 0} ;
-      for (k = 0 ; k < 2 ; ++k)
-      {
-        int size = strandHits[k].Size() ;
-        for (i = 0 ; i < size ; ++i)
-        {
-          strandHits[k][i].strand = (2 * k - 1) * (ridx == 0 ? 1 : -1) ; // the strand is with respect to the template, not read
-          //if (strandHits[k][i].l > strandLongestHit[k])
-          //  strandLongestHit[k] = strandHits[k][i].l ;
-        }
-        strandScore[k] = CalculateHitsScore(strandHits[k]) ;
-      }
-      
-      if (strandScore[1] >= strandScore[0])
-        hits.PushBack(strandHits[1]) ;
-      if (strandScore[0] >= strandScore[1]) // if equal, both strands will be added
-        hits.PushBack(strandHits[0]) ;
-      /*else
-      {
-        if (strandLongestHit[1] >= strandLongestHit[0])
-          hits.PushBack(strandHits[1]) ;
-        if (strandLongestHit[0] >= strandLongestHit[1]) 
-          hits.PushBack(strandHits[0]) ;
-      }*/
-
-      free(rc) ;
-    }
-    return hits.Size() ;
-  }
-
-  size_t TranslatedSearch(char *r, int rlen, SimpleVector<struct _BWTHit> &hits)
-  {
-    int i, k ;
-    int frame ; 
-    char *aa = strdup(r) ; // amino acid sequence
-    SimpleVector<struct _BWTHit> frameHits[3] ;
-    for (frame = 0 ; frame < 3 ; ++frame)
-    {
-      k = 0 ;
-      for (i = frame ; i + 2 < rlen ; i += 3)      
-      {
-        aa[k] = DnaToAa(r[i], r[i + 1], r[i + 2]) ;
-        // The backward search will handle these unknown characters.
-        //if (aa[k] == '?' || aa[k] == '_')
-        //  aa[k] = '?' ;
-        //if (aa[k] == '_')
-        //  break ;
-        ++k ;
-      }
-      //if (i + 2 < rlen) // if the last codon is a stop codon, we will not search it
-      //  k = 0 ;
-      aa[k] = '\0' ;
-      GetHitsFromRead(aa, k, frameHits[frame]) ;
-    }
-
-    // Use the frame with the highest score
-    size_t maxScore = 0 ;
-    size_t maxTag = 0 ;
-    size_t ret ;
-    for (frame = 0 ; frame < 3 ; ++frame)
-    {
-      size_t score = CalculateHitsScore(frameHits[frame]) ;
-      if (score > maxScore)
-      {
-        maxScore = score ;
-        maxTag = frame ;
-      }
-    }
-
-    ret = frameHits[maxTag].Size() ;
-    hits.PushBack( frameHits[maxTag] ) ;
-
-    free(aa) ;
-    return ret ;
-  }
-
-  //@return: the size of the hits after selecting the strand 
-  size_t SearchForwardAndReverse(char *r1, char *r2, SimpleVector<struct _BWTHit> &hits)
-  {
-    int i, k ;
-    char *rcR1 = NULL ;
-    char *rcR2 = NULL ;
-    int r1len = strlen(r1) ;
-    rcR1 = strdup(r1) ;
-    ReverseComplement(rcR1, r1len) ;
-    
-    SimpleVector<struct _BWTHit> strandHits[2] ; // 0: minus strand, 1: postive strand
-   
+    int k, frame ;
     if (!_protein)
     {
-      GetHitsFromRead(r1, r1len, strandHits[1]) ;
-      GetHitsFromRead(rcR1, r1len, strandHits[0]) ;
-      AdjustHitBoundaryFromStrandHits(r1, rcR1, r1len, strandHits) ;
-    }
-    else
-    {
-      TranslatedSearch(r1, r1len, strandHits[1]) ;
-      TranslatedSearch(rcR1, r1len, strandHits[0]) ;
+      for (k = 0 ; k < 2 ; ++k)
+        strandHits[k].PushBack(search.hits[k][0]) ;
+      AdjustHitBoundaryFromStrandHits(r, &search.s[0][0][0], search.s[0][0].size(), strandHits) ;
+      return ;
     }
 
+    for (k = 0 ; k < 2 ; ++k)
+    {
+      // Use the frame with the highest score
+      size_t maxScore = 0 ;
+      int maxTag = 0 ;
+      for (frame = 0 ; frame < 3 ; ++frame)
+      {
+        size_t score = CalculateHitsScore(search.hits[k][frame]) ;
+        if (score > maxScore)
+        {
+          maxScore = score ;
+          maxTag = frame ;
+        }
+      }
+      strandHits[k].PushBack(search.hits[k][maxTag]) ;
+    }
+  }
+
+  // Combine the hits of the read pair and select the strand
+  // search1, search2: the search results of r1 and r2
+  //@return: the size of the hits after selecting the strand 
+  size_t SelectHits(char *r1, char *r2, struct _readSearch &search1, struct _readSearch *search2, SimpleVector<struct _BWTHit> &hits)
+  {
+    int i, k ;
+    SimpleVector<struct _BWTHit> strandHits[2] ; // 0: minus strand, 1: postive strand
+    GetStrandHits(r1, search1, strandHits) ;
     if (r2)
     {
-      rcR2 = strdup(r2) ;
-      int r2len = strlen(r2) ;
-      ReverseComplement(rcR2, r2len) ;
       SimpleVector<struct _BWTHit> r2StrandHits[2] ; // 0: minus strand, 1: postive strand
-      
-      if (!_protein)
-      {
-        GetHitsFromRead(r2, r2len, r2StrandHits[1]) ;
-        GetHitsFromRead(rcR2, r2len, r2StrandHits[0]) ;
-        AdjustHitBoundaryFromStrandHits(r2, rcR2, r2len, r2StrandHits) ;
-      }
-      else
-      {
-        TranslatedSearch(r2, r2len, r2StrandHits[1]) ;
-        TranslatedSearch(rcR2, r2len, r2StrandHits[0]) ;
-      }
-
+      GetStrandHits(r2, *search2, r2StrandHits) ;
       for (i = 0 ; i <= 1 ; ++i)
         strandHits[i].PushBack(r2StrandHits[1 - i]) ;
     }
@@ -564,7 +517,6 @@ private:
 #ifdef LI_DEBUG
     printf("%s %lu %lu\n", __func__, strandScore[0], strandScore[1]) ;    
 #endif
-  
 
     if (strandScore[1] > strandScore[0] + strandScore[0] / 100)
       hits = strandHits[1] ;
@@ -575,18 +527,52 @@ private:
       hits = strandHits[1] ;
       hits.PushBack(strandHits[0]) ;
     }
-    
-    free(rcR1) ;
-    if (rcR2)
-      free(rcR2) ;
-
     return hits.Size() ;
   }
 
-  size_t GetClassificationFromHits(const SimpleVector<struct _BWTHit> &hits, struct _classifierResult &result)
+  // Add the BWT positions that represent the hit to positions
+  void GetHitPositions(const struct _BWTHit &hit, std::vector<size_t> &positions)
+  {
+    size_t j ;
+    if (hit.l < _param.minHitLen)
+      return ;
+    const size_t maxEntries = _param.maxResult * _param.maxResultPerHitFactor ;
+    if (hit.ep - hit.sp + 1 <= maxEntries 
+        || _param.maxResultPerHitFactor <= 0
+        || _param.maxResult <= 0)
+    {
+      for (j = hit.sp ; j <= hit.ep ; ++j)
+        positions.push_back(j) ;
+    }
+    else
+    {
+      // Since the first entry and last entry are likely to be more different
+      //   taxonomy-wisely, we shall search "bidirectionally" to make sure 
+      //   both end is covered
+      size_t rangeSize = hit.ep - hit.sp + 1 ;
+      size_t step = DIV_CEIL(rangeSize, maxEntries) ;
+      size_t resolvedCnt = 0 ;
+      for (j = hit.sp ; j <= hit.ep ; j += step)
+      {
+        positions.push_back(j) ;
+        ++resolvedCnt ;
+      }
+
+      for (j = hit.ep ; j >= hit.sp && j <= hit.ep ; j -= step)
+      {
+        positions.push_back(j) ;
+        ++resolvedCnt ;
+        if (resolvedCnt >= maxEntries)
+          break ;
+      }
+    }
+  }
+
+  // hitSeqIds: the sequence IDs for the positions from GetHitPositions
+  // hitSeqIdStart: the sequence IDs for the i-th hit is in [hitSeqIdStart[i], hitSeqIdStart[i + 1]). They will be sorted. 
+  size_t GetClassificationFromHits(const SimpleVector<struct _BWTHit> &hits, std::vector<size_t> &hitSeqIds, const size_t *hitSeqIdStart, struct _classifierResult &result)
   {
     int i, k ;
-    size_t j ;
     int hitCnt = hits.Size() ;
     std::map<size_t, struct _seqHitRecord > seqIdStrandHitRecord[2] ;
     
@@ -613,64 +599,19 @@ private:
         continue ;
       
       size_t score = CalculateHitScore(hits[i]) ;
-      std::map<size_t, int> localSeqIdHit ;
       k = (hits[i].strand + 1) / 2 ;
 #ifdef LI_DEBUG
       printf("hit: %d %d sp-ep: %lu %lu %lu offset_l: %d %d\n", i, k, hits[i].sp, hits[i].ep, hits[i].ep - hits[i].sp + 1, hits[i].offset, hits[i].l) ;
 #endif
-      const size_t maxEntries = _param.maxResult * _param.maxResultPerHitFactor ;
-      if (hits[i].ep - hits[i].sp + 1 <= maxEntries 
-          || _param.maxResultPerHitFactor <= 0
-          || _param.maxResult <= 0)
-      {
-        for (j = hits[i].sp ; j <= hits[i].ep ; ++j)
-        {
-          size_t backsearchL = 0 ;
-          size_t seqId = _fm.BackwardToSampledSA(j, backsearchL) ;
-#ifdef LI_DEBUG
-          printf("taxId: %lu seqId: %lu\n", _taxonomy.GetOrigTaxId( _taxonomy.SeqIdToTaxId(seqId) ), seqId) ;
-#endif
-          localSeqIdHit[seqId] = 1 ;
-        }
-      }
-      else
-      {
-        // Since the first entry and last entry are likely to be more different
-        //   taxonomy-wisely, we shall search "bidirectionally" to make sure 
-        //   both end is covered
-        size_t rangeSize = hits[i].ep - hits[i].sp + 1 ;
-        size_t step = DIV_CEIL(rangeSize, maxEntries) ;
-        size_t resolvedCnt = 0 ;
-        for (j = hits[i].sp ; j <= hits[i].ep ; j += step)
-        {
-          size_t backsearchL = 0 ;
-          size_t seqId = _fm.BackwardToSampledSA(j, backsearchL) ;
-#ifdef LI_DEBUG
-          printf("%lu\n", _taxonomy.GetOrigTaxId( _taxonomy.SeqIdToTaxId(seqId) )) ;
-#endif
-          localSeqIdHit[seqId] = 1 ;
-          ++resolvedCnt ;
-        }
-
-        for (j = hits[i].ep ; j >= hits[i].sp && j <= hits[i].ep ; j -= step)
-        {
-          size_t backsearchL = 0 ;
-          size_t seqId = _fm.BackwardToSampledSA(j, backsearchL) ;
-#ifdef LI_DEBUG
-          printf("%lu\n", _taxonomy.GetOrigTaxId( _taxonomy.SeqIdToTaxId(seqId) )) ;
-#endif
-          localSeqIdHit[seqId] = 1 ;
-          ++resolvedCnt ;
-          if (resolvedCnt >= maxEntries)
-            break ;
-        }
-      }
+      std::vector<size_t>::iterator idBegin = hitSeqIds.begin() + hitSeqIdStart[i] ;
+      std::vector<size_t>::iterator idEnd = hitSeqIds.begin() + hitSeqIdStart[i + 1] ;
+      std::sort(idBegin, idEnd) ;
+      idEnd = std::unique(idBegin, idEnd) ;
 
       // Update the scores for each seqid
-      for (std::map<size_t, int>::iterator iter = localSeqIdHit.begin() ;
-          iter != localSeqIdHit.end() ; ++iter)
+      for (std::vector<size_t>::iterator iter = idBegin ; iter != idEnd ; ++iter)
       {
-        size_t seqId = iter->first ;
+        size_t seqId = *iter ;
         if (!mixStrand && i > 0 && hits[i].ep == hits[i].sp && 
             hits[i - 1].ep == hits[i - 1].sp && 
             hits[i - 1].strand == hits[i].strand &&
@@ -950,15 +891,62 @@ public:
   // Main function to return the classification results 
   void Query(char *r1, char *r2, struct _classifierResult &result)
   {
-    result.Clear() ;
+    struct _classifierResult *pResult = &result ;
+    QueryBatch(&r1, &r2, &pResult, 1) ;
+  }
 
-    SimpleVector<struct _BWTHit> hits ;
-    
-    SearchForwardAndReverse(r1, r2, hits) ;
-    GetClassificationFromHits(hits, result) ;
-    result.queryLength = strlen(r1) ;
-    if (r2)
-      result.queryLength += strlen(r2) ;
+  // Classify cnt reads or read pairs together. It is faster for the index that is larger than the cache.
+  // r2[i]: NULL if there is no mate
+  void QueryBatch(char **r1, char **r2, struct _classifierResult **results, int cnt)
+  {
+    int i, j ;
+    std::vector<struct _readSearch> searches(2 * cnt) ;
+    std::vector<int> searchIdx(cnt) ;
+    int searchCnt = 0 ;
+    for (i = 0 ; i < cnt ; ++i)
+    {
+      searchIdx[i] = searchCnt ;
+      InitReadSearch(r1[i], searches[searchCnt]) ;
+      ++searchCnt ;
+      if (r2[i])
+      {
+        InitReadSearch(r2[i], searches[searchCnt]) ;
+        ++searchCnt ;
+      }
+    }
+    SearchHits(searches, searchCnt) ;
+
+    std::vector< SimpleVector<struct _BWTHit> > hits(cnt) ;
+    std::vector<size_t> positions ;
+    std::vector<size_t> positionStart(1, 0) ; // for each hit
+    std::vector<size_t> firstHit(cnt) ; // the index of the first hit in positionStart for each read
+    int resolved = 0 ; // the reads before this one have their results
+    for (i = 0 ; i < cnt ; ++i)
+    {
+      SelectHits(r1[i], r2[i], searches[searchIdx[i]], r2[i] ? &searches[searchIdx[i] + 1] : NULL, hits[i]) ;
+      firstHit[i] = positionStart.size() - 1 ;
+      const int hitCnt = hits[i].Size() ;
+      for (j = 0 ; j < hitCnt ; ++j)
+      {
+        GetHitPositions(hits[i][j], positions) ;
+        positionStart.push_back(positions.size()) ;
+      }
+
+      // Usually all the reads are resolved together. The limit is for hits with a huge number of positions (e.g. -k 0) 
+      if (i < cnt - 1 && positions.size() < POSITION_BATCH_SIZE)
+        continue ;
+      std::vector<size_t> seqIds(positions.size()) ;
+      _fm.BackwardToSampledSABatch(positions.data(), positions.size(), seqIds.data()) ;
+      for ( ; resolved <= i ; ++resolved)
+      {
+        struct _classifierResult &result = *results[resolved] ;
+        result.Clear() ;
+        GetClassificationFromHits(hits[resolved], seqIds, positionStart.data() + firstHit[resolved], result) ;
+        result.queryLength = strlen(r1[resolved]) + (r2[resolved] ? strlen(r2[resolved]) : 0) ;
+      }
+      positions.clear() ;
+      positionStart.assign(1, 0) ;
+    }
   }
 
   const Taxonomy &GetTaxonomy()

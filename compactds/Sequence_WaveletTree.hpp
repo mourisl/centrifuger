@@ -7,6 +7,7 @@
 #include <string.h>
 
 #include "Bitvector_Plain.hpp"
+#include "ParallelUtils.hpp"
 #include "Bitvector_RunLength.hpp"
 
 namespace compactds {
@@ -132,6 +133,32 @@ private:
     return ti ;
   }
   
+  // Allocate the nodes of the tree when all the codes have the same length, in the same order as BuildTree.
+  // cnt: the number of elements for each code
+  // nodeIdx: the node id for each prefix. The prefix of length d is put at 2^d-1+prefix.
+  int AllocateTree(const std::vector<size_t> &cnt, int codeLen, int depth, WORD prefix, std::vector<int> &nodeIdx)
+  {
+    int ti = _tNodeCnt ;
+    ++_tNodeCnt ;
+    nodeIdx[(1<<depth) - 1 + prefix] = ti ;
+
+    size_t len = 0 ;
+    for (size_t i = prefix << (codeLen - depth) ; i < (prefix + 1) << (codeLen - depth) ; ++i)
+      len += cnt[i] ;
+    _T[ti].v.SetSelectSpeed(_selectSpeed) ;
+    _T[ti].v.Malloc(len) ;
+    _T[ti].prefix = prefix ;
+    _T[ti].prefixLen = depth ;
+    if (depth == codeLen - 1 || len == 0)
+      _T[ti].children[0] = _T[ti].children[1] = -1 ;
+    else
+    {
+      _T[ti].children[0] = AllocateTree(cnt, codeLen, depth + 1, prefix << 1, nodeIdx) ;
+      _T[ti].children[1] = AllocateTree(cnt, codeLen, depth + 1, (prefix << 1) | 1ull, nodeIdx) ;
+    }
+    return ti ;
+  }
+
   int AccessInNode(int ti, size_t i) const
   {
     return _T[ti].v.Access(i) ;
@@ -209,6 +236,74 @@ public:
     WORD *bufferv = Utils::MallocByBits(sequenceLength) ; 
     BuildTree(S, alphabetMap, 0, 0, bufferv) ;
     free(bufferv) ;
+  }
+
+  // The parallel version of Init, which does not need extra memory for the sequence.
+  // It requires that BvClass is Bitvector_Plain, and all the characters have the same code length.
+  // The sequence is the concatenation of segmentCnt segments, and generate(i, f) should call
+  // f(element) for the elements in the i-th segment. It is called twice for each segment.
+  template <class Generator>
+  void InitFromSegments(size_t segmentCnt, Generator generate, size_t sequenceLength, const ALPHABET *alphabetMap, int threadCnt)
+  {
+    size_t i, j ;
+    this->_n = sequenceLength ;
+    if (_alphabets.GetSize() == 0)
+      _alphabets.InitFromList(alphabetMap, strlen(alphabetMap)) ;
+
+    const size_t alphabetSize = strlen(alphabetMap) ;
+    int codeLen = 0 ;
+    std::vector<WORD> codes(alphabetSize) ;
+    for (i = 0 ; i < alphabetSize ; ++i)
+      codes[i] = _alphabets.Encode(alphabetMap[i], codeLen) ;
+    const size_t codeCnt = 1ull<<codeLen ;
+
+    // start: the number of elements for each code before each segment
+    std::vector< std::vector<size_t> > start(segmentCnt + 1) ;
+    start[0].assign(codeCnt, 0) ;
+    ParallelUtils::ForEach(segmentCnt, threadCnt, [&](size_t seg)
+    {
+      std::vector<size_t> cnt(codeCnt, 0) ;
+      generate(seg, [&](WORD c) { ++cnt[codes[c]] ; }) ;
+      start[seg + 1].swap(cnt) ;
+    }) ;
+    for (i = 0 ; i < segmentCnt ; ++i)
+      for (j = 0 ; j < codeCnt ; ++j)
+        start[i + 1][j] += start[i][j] ;
+
+    _T = new struct _sequence_wavelettree_node<BvClass>[_alphabets.GetAlphabetCapacity() - 1] ; 
+    _tNodeCnt = 0 ;
+    std::vector<int> nodeIdx(codeCnt - 1, -1) ;
+    AllocateTree(start[segmentCnt], codeLen, 0, 0, nodeIdx) ;
+
+    ParallelUtils::ForEach(segmentCnt, threadCnt, [&](size_t seg)
+    {
+      std::vector<PackedRangeWriter> writers ;
+      writers.reserve(codeCnt - 1) ;
+      for (int d = 0 ; d < codeLen ; ++d)
+      {
+        const size_t width = codeCnt >> d ; // the number of codes with the same prefix
+        for (size_t p = 0 ; p < codeCnt ; p += width)
+        {
+          size_t s = 0 ;
+          for (size_t k = p ; k < p + width ; ++k)
+            s += start[seg][k] ;
+          int ti = nodeIdx[(1<<d) - 1 + p / width] ;
+          writers.push_back(PackedRangeWriter(ti >= 0 ? _T[ti].v.GetData() : NULL, 1, s)) ;
+        }
+      }
+      PackedRangeWriter *w = writers.data() ;
+      generate(seg, [&](WORD c) 
+      {
+        const WORD code = codes[c] ;
+        for (int d = 0 ; d < codeLen ; ++d)
+          w[(1<<d) - 1 + (code >> (codeLen - d))].Add( (code >> (codeLen - d - 1)) & 1 ) ;
+      }) ;
+    }) ;
+
+    ParallelUtils::ForEach(_tNodeCnt, threadCnt, [&](size_t ti) { _T[ti].v.Init() ; }) ;
+    _space = sizeof(*_T) * (_alphabets.GetAlphabetCapacity() - 1) ;
+    for (i = 0 ; i < (size_t)_tNodeCnt ; ++i)
+      _space += _T[i].v.GetSpace() - sizeof(_T[i].v) ;
   }
 
   // Return: the alphabet at position i.
@@ -315,6 +410,91 @@ public:
     }
     c = _alphabets.Decode(code, depth) ;
     return i + 1 ;
+  }
+
+  // Prefetch the root for a query on position i
+  void Prefetch(size_t i) const
+  {
+    _T[0].v.Prefetch(i) ;
+  }
+
+  // The batch functions go through the tree level by level for all the queries. 
+  // They assume the root is already prefetched for the queries. 
+  void RankAndTestBatch(const ALPHABET *c, const size_t *p, int m, size_t *rank, bool *isC) const
+  {
+    WORD code[SEQUENCE_BATCH_SIZE] ;
+    int codeLen[SEQUENCE_BATCH_SIZE] ;
+    int node[SEQUENCE_BATCH_SIZE] ;
+    int active[SEQUENCE_BATCH_SIZE] ;
+    int i, depth, activeCnt = m ;
+    for (i = 0 ; i < m ; ++i)
+    {
+      code[i] = _alphabets.Encode(c[i], codeLen[i]) ;
+      node[i] = 0 ;
+      rank[i] = p[i] ;
+      isC[i] = true ;
+      active[i] = i ;
+    }
+
+    for (depth = 0 ; activeCnt > 0 ; ++depth)
+    {
+      int nextCnt = 0 ;
+      for (i = 0 ; i < activeCnt ; ++i)
+      {
+        const int k = active[i] ;
+        const BvClass &v = _T[node[k]].v ;
+        const int b = (code[k] >> (codeLen[k] - depth - 1)) & 1 ;
+        isC[k] = isC[k] && (v.Access(rank[k]) == b) ;
+        rank[k] = v.Rank(b, rank[k]) ;
+        if (rank[k] == 0 || depth == codeLen[k] - 1)
+          continue ;
+        --rank[k] ;
+        node[k] = _T[node[k]].children[b] ;
+        _T[node[k]].v.Prefetch(rank[k]) ;
+        active[nextCnt] = k ;
+        ++nextCnt ;
+      }
+      activeCnt = nextCnt ;
+    }
+  }
+
+  void InverseSelectBatch(const size_t *p, int m, size_t *rank, ALPHABET *c) const
+  {
+    WORD code[SEQUENCE_BATCH_SIZE] ;
+    int node[SEQUENCE_BATCH_SIZE] ;
+    int active[SEQUENCE_BATCH_SIZE] ;
+    int i, depth, activeCnt = m ;
+    for (i = 0 ; i < m ; ++i)
+    {
+      code[i] = 0 ;
+      node[i] = 0 ;
+      rank[i] = p[i] ;
+      active[i] = i ;
+    }
+
+    for (depth = 0 ; activeCnt > 0 ; ++depth)
+    {
+      int nextCnt = 0 ;
+      for (i = 0 ; i < activeCnt ; ++i)
+      {
+        const int k = active[i] ;
+        const BvClass &v = _T[node[k]].v ;
+        const int b = v.Access(rank[k]) ;
+        code[k] = (code[k] << 1) | b ;
+        rank[k] = v.Rank(b, rank[k]) ;
+        node[k] = _T[node[k]].children[b] ;
+        if (node[k] == -1)
+        {
+          c[k] = _alphabets.Decode(code[k], depth + 1) ;
+          continue ;
+        }
+        --rank[k] ;
+        _T[node[k]].v.Prefetch(rank[k]) ;
+        active[nextCnt] = k ;
+        ++nextCnt ;
+      }
+      activeCnt = nextCnt ;
+    }
   }
 
   void PairRank(ALPHABET c, size_t i, size_t j, int inclusivei, int inclusivej, size_t &ranki, size_t &rankj) const

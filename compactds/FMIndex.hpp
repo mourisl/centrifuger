@@ -3,9 +3,11 @@
 
 #include <stdio.h>
 
+#include "Sequence.hpp"
 #include "Alphabet.hpp"
 #include "FixedSizeElemArray.hpp"
 #include "FMBuilder.hpp"
+#include "ParallelUtils.hpp"
 
 // Auxiliary data, other than the BWT and F (alphabet partial sum), for FM index
 // Should be directly initalized through FMBuilderParam, simplifies the parameter passing
@@ -147,7 +149,7 @@ struct _FMIndexAuxData
     LOAD_VAR(fp, adjustedSA0) ;
 
     sampledSA.Load(fp) ; 
-    precomputedRange = (std::pair<size_t, size_t> *)malloc(
+    precomputedRange = (std::pair<size_t, size_t> *)Utils::MallocHuge(
         sizeof(std::pair<size_t, size_t>) * precomputeSize) ;
     LOAD_ARR(fp, precomputedRange, precomputeSize) ;
 
@@ -183,6 +185,19 @@ struct _FMIndexAuxData
     if (hasEndMarker)
       endMarkerSA.Load(fp) ;
   }
+} ;
+
+// The state of a backward search in FMIndex::BackwardSearchBatch
+struct _backwardSearchTask
+{
+  const char *s ;
+  size_t m ; // search from s[m - 1] to s[0]
+  // The result, the same as in FMIndex::BackwardSearch
+  size_t l ;
+  size_t sp, ep ;
+
+  int stage ; // 0: start, 1: precomputedRange is prefetched, 2: extension, 3: the last extension failed, -1: finished. Set by BackwardSearchBatch
+  WORD initW ;
 } ;
 
 template <class SeqClass>
@@ -228,6 +243,57 @@ private:
     }
   
     return false ;
+  }
+
+  // Move the task to the next stage that needs memory access. 
+  // @return: false if the search is finished
+  bool PrepareSearchStep(struct _backwardSearchTask &t) const
+  {
+    size_t i ;
+    const size_t width = _auxData.precomputeWidth ;
+    if (t.stage == 0)
+    {
+      t.l = 0 ;
+      t.sp = 1 ;
+      t.ep = 0 ;
+      if (t.m < width)
+        return false ;
+      t.initW = 0 ;
+      for (i = 0 ; i < width ; ++i)
+      {
+        const char ch = t.s[t.m - 1 - i] ;
+        if (!_alphabets.IsIn(ch))
+        {
+          t.l = i ;
+          return false ;
+        }
+        t.initW = (t.initW << _plainAlphabetBits) | _plainAlphabetCoder.Encode(ch) ;
+      }
+      CACHE_PREFETCH(_auxData.precomputedRange + t.initW) ;
+      t.stage = 1 ;
+      return true ;
+    }
+    else if (t.stage == 3) // The extension failed
+      return false ;
+
+    if (t.l == 0 && width == 0)
+    {
+      t.sp = 0 ;
+      t.ep = _n - 1 ;
+    }
+    else if (t.l == 0) // stage 2 without the initial range
+    {
+      const std::pair<size_t, size_t> &range = _auxData.precomputedRange[t.initW] ;
+      if (range.second == 0)
+      {
+        t.l = width - 1 ;
+        return false ;
+      }
+      t.sp = range.first ;
+      t.ep = range.first + range.second - 1 ;
+      t.l = width ;
+    }
+    return t.l < t.m && _alphabets.IsIn(t.s[t.m - 1 - t.l]) ;
   }
 public:
   struct _FMIndexAuxData _auxData ; // the data used for locate operation
@@ -275,9 +341,8 @@ public:
     _auxData.sampleRate = builderParam.sampleRate ;
     _auxData.sampleSize = builderParam.sampleSize ;
     _auxData.sampleStrategy = builderParam.sampleStrategy ;
-    //_auxData.sampledSA = builderParam.sampledSA ;
-    _auxData.sampledSA.InitFromArray(0, builderParam.sampledSA, _auxData.sampleSize) ;
-    free(builderParam.sampledSA) ;
+    _auxData.sampledSA.Swap(builderParam.sampledSA) ;
+    _auxData.sampledSA.ShrinkElemLength( MAX(Utils::CountBits(builderParam.sampledSAMax), 1) ) ;
     
     if (builderParam.hasEndMarker)
     {
@@ -331,17 +396,21 @@ public:
 
     // L list
     _BWT.SetAlphabet(_alphabets) ;
-    _BWT.Init(BWT, n, alphabetMapping) ;
+    _BWT.InitWithThreads(BWT, n, alphabetMapping, builderParam.threadCnt) ;
     if (_auxData.printLog)
       _BWT.PrintStats() ;
 
     // F list
     _plainAlphabetPartialSum = (size_t *)calloc(alphabetSize + 1,
         sizeof(*_plainAlphabetPartialSum)) ;
-    for (i = 0 ; i < n ; ++i)
+    const size_t segmentLen = 1<<22 ;
+    ParallelUtils::ForEach(DIV_CEIL(n, segmentLen), builderParam.threadCnt, [&](size_t seg)
     {
-      ++_plainAlphabetPartialSum[BWT.Read(i)] ; 
-    }
+      std::vector<size_t> cnt(1ull<<BWT.GetElemLength(), 0) ;
+      BWT.ForEach(seg * segmentLen, MIN((seg + 1) * segmentLen, n), [&](WORD c) { ++cnt[c] ; }) ;
+      for (int c = 0 ; c < alphabetSize ; ++c)
+        __atomic_fetch_add(_plainAlphabetPartialSum + c, cnt[c], __ATOMIC_RELAXED) ;
+    }) ;
     for (i = 1 ; (int)i < alphabetSize ; ++i)
       _plainAlphabetPartialSum[i] += _plainAlphabetPartialSum[i - 1] ;
     for (i = alphabetSize ; i >= 1 ; --i)
@@ -573,6 +642,170 @@ public:
       ++l ;
     }
     return ret ;
+  }
+
+  // Run BackwardSearch for many strings together, so the cache misses can be served at the same time.
+  // finish(i): called when tasks[i] has the result. Return true if tasks[i].m has a new value for another search.
+  template <class Func>
+  void BackwardSearchBatch(struct _backwardSearchTask *tasks, size_t taskCnt, Func finish) const
+  {
+    const int maxActive = SEQUENCE_BATCH_SIZE / 2 ; // A task can have two rank queries
+    int active[SEQUENCE_BATCH_SIZE / 2] ; 
+    int activeCnt = 0 ;
+    size_t nextTask = 0 ;
+    
+    ALPHABET c[SEQUENCE_BATCH_SIZE] ;
+    size_t p[SEQUENCE_BATCH_SIZE] ;
+    size_t rank[SEQUENCE_BATCH_SIZE] ;
+    bool isC[SEQUENCE_BATCH_SIZE] ;
+    while (1)
+    {
+      int i ;
+      for ( ; activeCnt < maxActive && nextTask < taskCnt ; ++nextTask, ++activeCnt)
+      {
+        tasks[nextTask].stage = 0 ;
+        active[activeCnt] = nextTask ;
+      }
+      if (activeCnt == 0)
+        break ;
+
+      // Collect the rank queries. The finished tasks are removed.
+      int queryCnt = 0 ;
+      int keptCnt = 0 ;
+      for (i = 0 ; i < activeCnt ; ++i)
+      {
+        struct _backwardSearchTask &t = tasks[active[i]] ;
+        while (!PrepareSearchStep(t))
+        {
+          if (!finish(active[i]))
+          {
+            t.stage = -1 ;
+            break ;
+          }
+          t.stage = 0 ;
+        }
+        if (t.stage == -1)
+          continue ;
+        active[keptCnt] = active[i] ;
+        ++keptCnt ;
+        if (t.stage == 2)
+        {
+          const ALPHABET ch = t.s[t.m - 1 - t.l] ;
+          if (t.sp != t.ep && t.sp > 0)
+          {
+            c[queryCnt] = ch ;
+            p[queryCnt] = t.sp - 1 ;
+            ++queryCnt ;
+          }
+          c[queryCnt] = ch ;
+          p[queryCnt] = t.ep ;
+          ++queryCnt ;
+        }
+      }
+      activeCnt = keptCnt ;
+      _BWT.RankAndTestBatch(c, p, queryCnt, rank, isC) ;
+
+      // Update the ranges in the same order, see BackwardExtend
+      int q = 0 ;
+      for (i = 0 ; i < activeCnt ; ++i)
+      {
+        struct _backwardSearchTask &t = tasks[active[i]] ;
+        if (t.stage != 2)
+        {
+          t.stage = 2 ; // The precomputed range is ready in the next round
+          t.l = 0 ;
+          continue ;
+        }
+        const ALPHABET ch = t.s[t.m - 1 - t.l] ;
+        const size_t offset = _plainAlphabetPartialSum[ _plainAlphabetCoder.Encode(ch) ] ;
+        size_t nextSp, nextEp ;
+        if (t.sp != t.ep)
+        {
+          size_t r = 0 ;
+          if (t.sp > 0)
+          {
+            r = rank[q] ;
+            ++q ;
+          }
+          nextSp = offset + r + (ch == _lastChr && t.sp <= _firstISA ? 1 : 0) ;
+          nextEp = offset + rank[q] + (ch == _lastChr && t.ep < _firstISA ? 1 : 0) - 1 ;
+        }
+        else
+        {
+          nextEp = offset + rank[q] + (ch == _lastChr && t.ep < _firstISA ? 1 : 0) - 1 ;
+          nextSp = isC[q] && t.ep != _firstISA ? nextEp : nextEp + 1 ;
+        }
+        ++q ;
+        if (nextSp > nextEp || nextEp > _n)
+          t.stage = 3 ; 
+        else
+        {
+          t.sp = nextSp ;
+          t.ep = nextEp ;
+          ++t.l ;
+        }
+      }
+    }
+  }
+
+  // Run BackwardToSampledSA for many positions together.
+  void BackwardToSampledSABatch(const size_t *positions, size_t cnt, size_t *sa)
+  {
+    const int maxActive = SEQUENCE_BATCH_SIZE / 2 ;
+    size_t owner[SEQUENCE_BATCH_SIZE] ;
+    size_t p[SEQUENCE_BATCH_SIZE] ;
+    size_t rank[SEQUENCE_BATCH_SIZE] ;
+    ALPHABET c[SEQUENCE_BATCH_SIZE] ;
+    // The ones reached sampledSA, which are prefetched and will be read in the next round
+    size_t sampledOwner[SEQUENCE_BATCH_SIZE] ;
+    size_t sampledIdx[SEQUENCE_BATCH_SIZE] ; 
+    int sampledCnt = 0 ;
+    int activeCnt = 0 ;
+    size_t next = 0 ;
+    const size_t sampleRate = _auxData.sampleRate ;
+    const bool sampleRateIsPower2 = (sampleRate & (sampleRate - 1)) == 0 ;
+    while (next < cnt || activeCnt > 0)
+    {
+      int i ;
+      for ( ; activeCnt < maxActive && next < cnt ; ++next, ++activeCnt)
+      {
+        owner[activeCnt] = next ;
+        p[activeCnt] = positions[next] ;
+      }
+
+      int newSampledCnt = 0 ;
+      int keptCnt = 0 ;
+      for (i = 0 ; i < sampledCnt ; ++i)
+        sa[sampledOwner[i]] = _auxData.sampledSA.Read(sampledIdx[i]) ;
+      for (i = 0 ; i < activeCnt ; ++i)
+      {
+        if (sampleRateIsPower2 && (p[i] & (sampleRate - 1)) == 0
+            && p[i] != _firstISA && !_auxData.hasEndMarker) // the common case of GetSampledSA
+        {
+          sampledOwner[newSampledCnt] = owner[i] ;
+          sampledIdx[newSampledCnt] = p[i] / sampleRate ;
+          _auxData.sampledSA.Prefetch(sampledIdx[newSampledCnt]) ;
+          ++newSampledCnt ;
+        }
+        else if (!GetSampledSA(p[i], sa[owner[i]]))
+        {
+          owner[keptCnt] = owner[i] ;
+          p[keptCnt] = p[i] ;
+          ++keptCnt ;
+        }
+      }
+      sampledCnt = newSampledCnt ;
+      activeCnt = keptCnt ;
+
+      _BWT.InverseSelectBatch(p, activeCnt, rank, c) ;
+      for (i = 0 ; i < activeCnt ; ++i)
+      {
+        size_t r = rank[i] + (c[i] == _lastChr && p[i] < _firstISA ? 1 : 0) ;
+        p[i] = _plainAlphabetPartialSum[ _plainAlphabetCoder.Encode(c[i]) ] + r - 1 ;
+      }
+    }
+    for (int i = 0 ; i < sampledCnt ; ++i)
+      sa[sampledOwner[i]] = _auxData.sampledSA.Read(sampledIdx[i]) ;
   }
 
   // return ISA[n - 1]

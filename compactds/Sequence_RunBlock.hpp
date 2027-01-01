@@ -176,6 +176,155 @@ private:
     return bestTag ;
   }
 
+  // Generate the elements that are not in the run blocks 
+  struct PlainBlockGenerator
+  {
+    const FixedSizeElemArray &S ;
+    const WORD *B ; // whether a block is a run block
+    size_t n, b, segmentLen ;
+
+    template <class Func>
+    void operator()(size_t seg, Func f) const
+    {
+      const size_t end = MIN((seg + 1) * segmentLen, n) ;
+      size_t i, j ;
+      for (i = seg * segmentLen ; i < end ; i = j)
+      {
+        for (j = i ; j < end && !Utils::BitRead(B, j / b) ; j += b)
+          ;
+        S.ForEach(i, MIN(j, end), f) ;
+        for ( ; j < end && Utils::BitRead(B, j / b) ; j += b)
+          ;
+      }
+    }
+  } ;
+
+  // Generate one element for each run block 
+  struct RunBlockGenerator
+  {
+    const FixedSizeElemArray &S ;
+    const WORD *B ;
+    size_t n, b, segmentLen ;
+
+    template <class Func>
+    void operator()(size_t seg, Func f) const
+    {
+      const size_t end = MIN((seg + 1) * segmentLen, n) ;
+      if (b >= n && seg > 0) // Only one block for all the segments
+        return ;
+      for (size_t i = seg * segmentLen ; i < end ; i += b)
+        if (Utils::BitRead(B, i / b))
+          f(S.Read(i)) ;
+    }
+  } ;
+
+  // The information for the batch functions
+  struct _blockBatch
+  {
+    size_t offset[SEQUENCE_BATCH_SIZE] ; // the offset in the block
+    int type[SEQUENCE_BATCH_SIZE] ;
+    size_t typeCnt[SEQUENCE_BATCH_SIZE] ; // the number of blocks of the same type until this block
+    size_t otherCnt[SEQUENCE_BATCH_SIZE] ; // the number of blocks of the other type
+  } ;
+
+  // The queries on one of the wavelet trees
+  struct _treeBatch
+  {
+    int cnt ;
+    int owner[SEQUENCE_BATCH_SIZE] ; // the index of the original query
+    ALPHABET c[SEQUENCE_BATCH_SIZE] ;
+    size_t p[SEQUENCE_BATCH_SIZE] ;
+    size_t rank[SEQUENCE_BATCH_SIZE] ;
+    bool isC[SEQUENCE_BATCH_SIZE] ;
+
+    _treeBatch():cnt(0), c(), p() {}
+
+    void Add(int k, size_t pos)
+    {
+      owner[cnt] = k ;
+      p[cnt] = pos ;
+      ++cnt ;
+    }
+  } ;
+
+  void LocateBlockBatch(const size_t *p, int m, struct _blockBatch &block) const
+  {
+    int k ;
+    size_t bi[SEQUENCE_BATCH_SIZE] ;
+    for (k = 0 ; k < m ; ++k)
+    {
+      bi[k] = p[k] / _b ;
+      block.offset[k] = p[k] - bi[k] * _b ;
+      _useRunBlock.Prefetch(bi[k]) ;
+    }
+    for (k = 0 ; k < m ; ++k)
+    {
+      block.type[k] = _useRunBlock.Access(bi[k]) ;
+      block.typeCnt[k] = _useRunBlock.Rank(block.type[k], bi[k]) ;
+      block.otherCnt[k] = bi[k] + 1 - block.typeCnt[k] ;
+    }
+  }
+
+  // Add the position in the tree for the block type of query k, and the last position before it in the other tree 
+  void AddTreeQuery(size_t p, const struct _blockBatch &block, int k, struct _treeBatch &plain, struct _treeBatch &run) const
+  {
+    const size_t plainCnt = block.type[k] == 0 ? block.typeCnt[k] : block.otherCnt[k] ;
+    const size_t runCnt = block.type[k] == 0 ? block.otherCnt[k] : block.typeCnt[k] ;
+    if (plainCnt > 0)
+    {
+      size_t pos = block.type[k] == 0 ? (plainCnt - 1) * _b + block.offset[k] : plainCnt * _b - 1 ;
+      _waveletSeq.Prefetch(pos) ;
+      plain.Add(k, pos) ;
+    }
+    if (runCnt > 0)
+    {
+      _runBlockSeq.Prefetch(runCnt - 1) ;
+      run.Add(k, runCnt - 1) ;
+    }
+  }
+
+  // Move the queries whose own block is not of the given type to other
+  static void SplitTreeBatch(const struct _blockBatch &block, int type, struct _treeBatch &batch, struct _treeBatch &other)
+  {
+    int cnt = batch.cnt ;
+    batch.cnt = 0 ;
+    for (int i = 0 ; i < cnt ; ++i)
+    {
+      if (block.type[batch.owner[i]] == type)
+        batch.Add(batch.owner[i], batch.p[i]) ;
+      else
+        other.Add(batch.owner[i], batch.p[i]) ;
+    }
+  }
+
+  // Split the sequence into segments for the threads. A segment has complete blocks, unless there is only one block.
+  // Each WORD of the block indicator only belongs to one segment.
+  size_t GetSegmentLength(int threadCnt) const
+  {
+    size_t len = MAX(DIV_CEIL(_n, 8 * (size_t)threadCnt), (size_t)1<<20) ;
+    if (_blockCnt > 1)
+      len = DIV_CEIL(len, _b * WORDBITS) * _b * WORDBITS ;
+    return len ;
+  }
+
+  // Find the run blocks, and mark them on B
+  void MarkRunBlocks(const FixedSizeElemArray &S, WORD *B, size_t segmentLen, int threadCnt) const
+  {
+    if (_blockCnt == 1)
+    {
+      if (S.IsRun(0, _n))
+        Utils::BitSet(B, 0) ;
+      return ;
+    }
+    ParallelUtils::ForEach(DIV_CEIL(_n, segmentLen), threadCnt, [&](size_t seg)
+    {
+      const size_t end = MIN((seg + 1) * segmentLen, _n) ;
+      for (size_t i = seg * segmentLen ; i < end ; i += _b)
+        if (S.IsRun(i, MIN(i + _b, _n)))
+          Utils::BitSet(B, i / _b) ;
+    }) ;
+  }
+
 public:
   Sequence_RunBlock() 
   {
@@ -230,7 +379,11 @@ public:
 
   void Init(const FixedSizeElemArray &S, size_t sequenceLength, const ALPHABET *alphabetMap) 
   {
-    size_t i, j ;
+    InitWithThreads(S, sequenceLength, alphabetMap, 1) ;
+  }
+
+  void InitWithThreads(const FixedSizeElemArray &S, size_t sequenceLength, const ALPHABET *alphabetMap, int threadCnt) 
+  {
 
     _n = sequenceLength ;
     size_t alphabetSize = _alphabets.GetSize() ;
@@ -239,7 +392,6 @@ public:
       _alphabets.InitFromList(alphabetMap, strlen(alphabetMap)) ;
       alphabetSize = _alphabets.GetSize() ;
     }
-    size_t alphabetBits = Utils::Log2Ceil(alphabetSize) ;
     if (_b == 0)
       _b = ComputeBlockSize(S, sequenceLength, alphabetSize) ;
     if (_b == 1)
@@ -248,106 +400,27 @@ public:
     
     WORD *B = Utils::MallocByBits(_blockCnt) ; // block indicator 
 
-    for (i = 0 ; i < _n ; i += _b)
-    {
-      int prevc = S.Read(i) ;
-      size_t rcnt = 1 ;
-      for (j = 1 ; j < _b && i + j < _n ; ++j)
-      {
-        int c = S.Read(i + j) ;
-        if (c != prevc)
-        {
-          ++rcnt ;
-          prevc = c ;
-          break ;
-        }
-      }
-      if (rcnt == 1)
-      {
-        Utils::BitSet(B, i / _b) ;
-      }
-    }
+    const size_t segmentLen = GetSegmentLength(threadCnt) ;
+    const size_t segmentCnt = DIV_CEIL(_n, segmentLen) ;
+    MarkRunBlocks(S, B, segmentLen, threadCnt) ;
     _useRunBlock.SetSelectSpeed(DS_SELECT_SPEED_NO) ;
     _useRunBlock.Init(B, _blockCnt) ;
     
     // Split the sequence into two parts
-    FixedSizeElemArray tmpS ;
-    
-    size_t rbCount = _useRunBlock.Rank(1, _blockCnt) ;
-    if (rbCount > 0)
-      tmpS.Malloc(S.GetElemLength(), MAX(rbCount, _n - _b * (rbCount-1)) + 1) ; // The minus 1 to the rbCount is to handle the case where the last block is a run block and will overcount 
-    else
-      tmpS.Malloc(S.GetElemLength(), _n) ;
-
-    int k ; // use run block
-    for ( k = 0 ; k <= 1 ; ++k)
+    const size_t runBlockCnt = _useRunBlock.Rank(1, _blockCnt) ;
+    const bool lastIsRunBlock = Utils::BitRead(B, _blockCnt - 1) ;
+    const size_t runBlockLen = runBlockCnt * _b - (lastIsRunBlock ? _blockCnt * _b - _n : 0) ; // The last block could be shorter
+    if (_n > runBlockLen)
     {
-      size_t size = 0 ; 
-      size_t elemPerWord = size_t(WORDBITS/alphabetBits) ; // each word can hold this number of elements  
-      WORD w = 0 ; // w holding tempoary elements that will be write into tmpS in chunk
-      size_t wElem = 0 ; // How many element w is holding now
-      for (i = 0 ; i < _n ; i += _b)
-      {
-        if (Utils::BitRead(B, i / _b) != k)
-          continue ;
-        if (k == 0)
-        {
-          for (j = 0 ; j < _b && i + j < _n ; ++j)
-          {
-            w |= (S.Read(i + j) << (wElem * alphabetBits)) ;
-            ++wElem ;
-            if (wElem >= elemPerWord)
-            {
-              tmpS.PackWrite(size, w, wElem) ;
-              size += wElem ;
-              
-              w = 0 ;
-              wElem = 0 ;
-            }
-          }
-        }
-        else
-        {
-          w |= (S.Read(i) << (wElem * alphabetBits)) ;
-          ++wElem ;
-          if (wElem >= elemPerWord)
-          {
-            tmpS.PackWrite(size, w, wElem) ;
-            size += wElem ;
-
-            w = 0 ;
-            wElem = 0 ;
-          }
-        }
-      }
-
-      if (wElem > 0)
-      {
-        tmpS.PackWrite(size, w, wElem) ;
-        size += wElem ;
-
-        w = 0 ;
-        wElem = 0 ;
-      }
-      
-      tmpS.SetSize(size) ;
-      //printf("%d %d\n", _b, size) ;
-      if (k == 0)
-      {
-        if (size > 0)
-        {
-          _waveletSeq.SetSelectSpeed( DS_SELECT_SPEED_NO ) ;
-          _waveletSeq.Init(tmpS, size, alphabetMap) ;
-        }
-      }
-      else
-      {
-        if (size > 0)
-        {
-          _runBlockSeq.SetSelectSpeed( DS_SELECT_SPEED_NO ) ;
-          _runBlockSeq.Init(tmpS, size, alphabetMap) ;
-        }
-      }
+      _waveletSeq.SetSelectSpeed( DS_SELECT_SPEED_NO ) ;
+      _waveletSeq.InitFromSegments(segmentCnt, PlainBlockGenerator{S, B, _n, _b, segmentLen}, 
+          _n - runBlockLen, alphabetMap, threadCnt) ;
+    }
+    if (runBlockCnt > 0)
+    {
+      _runBlockSeq.SetSelectSpeed( DS_SELECT_SPEED_NO ) ;
+      _runBlockSeq.InitFromSegments(segmentCnt, RunBlockGenerator{S, B, _n, _b, segmentLen}, 
+          runBlockCnt, alphabetMap, threadCnt) ;
     }
     _space += _useRunBlock.GetSpace() - sizeof(_useRunBlock) ;
     _space += _waveletSeq.GetSpace() - sizeof(_waveletSeq) ;
@@ -477,6 +550,113 @@ public:
       ret += _waveletSeq.Rank(c, otherRanki * _b - 1) ;
 
     return ret ;
+  }
+
+  void RankAndTestBatch(const ALPHABET *c, const size_t *p, int m, size_t *rank, bool *isC) const
+  {
+    int k ;
+    if (_b == _n)
+    {
+      if (_useRunBlock.Access(0) == 1)
+      {
+        for (k = 0 ; k < m ; ++k)
+          rank[k] = RankAndTest(c[k], p[k], isC[k]) ;
+        return ;
+      }
+      for (k = 0 ; k < m ; ++k)
+        _waveletSeq.Prefetch(p[k]) ;
+      _waveletSeq.RankAndTestBatch(c, p, m, rank, isC) ;
+      return ;
+    }
+
+    struct _blockBatch block ;
+    struct _treeBatch plain, run ; // the queries on _waveletSeq and _runBlockSeq
+    LocateBlockBatch(p, m, block) ;
+    for (k = 0 ; k < m ; ++k)
+    {
+      AddTreeQuery(p[k], block, k, plain, run) ;
+      if (block.type[k] == 0 || block.otherCnt[k] > 0)
+        plain.c[plain.cnt - 1] = c[k] ;
+      if (block.type[k] == 1 || block.otherCnt[k] > 0)
+        run.c[run.cnt - 1] = c[k] ;
+    }
+    _waveletSeq.RankAndTestBatch(plain.c, plain.p, plain.cnt, plain.rank, plain.isC) ;
+    _runBlockSeq.RankAndTestBatch(run.c, run.p, run.cnt, run.rank, run.isC) ;
+
+    for (k = 0 ; k < m ; ++k)
+      rank[k] = 0 ;
+    for (int i = 0 ; i < plain.cnt ; ++i)
+    {
+      k = plain.owner[i] ;
+      rank[k] += plain.rank[i] ;
+      if (block.type[k] == 0)
+        isC[k] = plain.isC[i] ;
+    }
+    for (int i = 0 ; i < run.cnt ; ++i)
+    {
+      k = run.owner[i] ;
+      rank[k] += run.rank[i] * _b ;
+      if (block.type[k] == 1)
+      {
+        isC[k] = run.isC[i] ;
+        if (isC[k]) // p[k] is in the last block of the rank
+          rank[k] = rank[k] - _b + block.offset[k] + 1 ;
+      }
+    }
+  }
+
+  void InverseSelectBatch(const size_t *p, int m, size_t *rank, ALPHABET *c) const
+  {
+    int i, k ;
+    if (_b == _n)
+    {
+      if (_useRunBlock.Access(0) == 1)
+      {
+        for (k = 0 ; k < m ; ++k)
+          rank[k] = InverseSelect(p[k], c[k]) ;
+        return ;
+      }
+      for (k = 0 ; k < m ; ++k)
+        _waveletSeq.Prefetch(p[k]) ;
+      _waveletSeq.InverseSelectBatch(p, m, rank, c) ;
+      return ;
+    }
+
+    struct _blockBatch block ;
+    struct _treeBatch plain, run ;
+    LocateBlockBatch(p, m, block) ;
+    // The first round is for the characters
+    for (k = 0 ; k < m ; ++k)
+      AddTreeQuery(p[k], block, k, plain, run) ;
+    // Put the queries on the block type of p[k] to the front, because the others need to know the characters
+    struct _treeBatch plainOther, runOther ;
+    SplitTreeBatch(block, 0, plain, plainOther) ;
+    SplitTreeBatch(block, 1, run, runOther) ;
+    _waveletSeq.InverseSelectBatch(plain.p, plain.cnt, plain.rank, plain.c) ;
+    _runBlockSeq.InverseSelectBatch(run.p, run.cnt, run.rank, run.c) ;
+    for (i = 0 ; i < plain.cnt ; ++i)
+    {
+      k = plain.owner[i] ;
+      c[k] = plain.c[i] ;
+      rank[k] = plain.rank[i] ;
+    }
+    for (i = 0 ; i < run.cnt ; ++i)
+    {
+      k = run.owner[i] ;
+      c[k] = run.c[i] ;
+      rank[k] = (run.rank[i] - 1) * _b + block.offset[k] + 1 ;
+    }
+
+    for (i = 0 ; i < plainOther.cnt ; ++i)
+      plainOther.c[i] = c[plainOther.owner[i]] ;
+    for (i = 0 ; i < runOther.cnt ; ++i)
+      runOther.c[i] = c[runOther.owner[i]] ;
+    _waveletSeq.RankAndTestBatch(plainOther.c, plainOther.p, plainOther.cnt, plainOther.rank, plainOther.isC) ;
+    _runBlockSeq.RankAndTestBatch(runOther.c, runOther.p, runOther.cnt, runOther.rank, runOther.isC) ;
+    for (i = 0 ; i < plainOther.cnt ; ++i)
+      rank[plainOther.owner[i]] += plainOther.rank[i] ;
+    for (i = 0 ; i < runOther.cnt ; ++i)
+      rank[runOther.owner[i]] += runOther.rank[i] * _b ;
   }
 
   void PairRank(ALPHABET c, size_t i, size_t j, int inclusivei, int inclusivej, size_t &reti, size_t &retj) const
